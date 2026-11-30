@@ -146,7 +146,7 @@ export function XceleratorQuoteSave({
 
   const plan = save.status === "preview" || save.status === "saving" ? save.plan : null;
   const busy = save.status === "checking" || save.status === "saving";
-  const priceSource = inputs.accountNo ? `rate sheet with ${inputs.accountNo}'s own extras` : "rate sheet";
+  const priceSource = inputs.accountNo ? `${inputs.accountNo}'s rates from Xcelerator, rate sheet for the rest` : "rate sheet";
 
   return (
     <div ref={sectionRef} className="mt-5 border-t border-zinc-100 pt-4 dark:border-zinc-800">

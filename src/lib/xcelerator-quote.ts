@@ -41,6 +41,7 @@ import {
   type QuoteInputs,
   type QuoteResult,
   type VehicleClass,
+  type XceleratorBaseRate,
 } from "./quote-types";
 
 export function isXceleratorQuoteConfigured(): boolean {
@@ -213,6 +214,7 @@ type DefaultOrder = Record<string, unknown> & {
   TerminalId?: number;
   ServiceId?: number;
   ClientStatus?: string;
+  PricingSchemeId?: number;
 };
 
 const VEHICLE_NAMES: Record<VehicleClass, RegExp[]> = {
@@ -297,7 +299,7 @@ async function plannedAddress(place: string, side: string): Promise<PlannedAddre
  * account has a matching one, else in Misc (see prepare).
  */
 function chargeFields(quote: QuoteResult) {
-  const f = { OrderCharge: 0, WaitTimeCharge: 0, WeightCharge: 0, AfterHoursCharge: 0, MiscCharge: 0 };
+  const f = { OrderCharge: 0, ClientDiscountAmt: 0, WaitTimeCharge: 0, WeightCharge: 0, AfterHoursCharge: 0, MiscCharge: 0 };
   const lines: { label: string; amount: string }[] = [];
   const extras = new Map<number, number>();
   let extrasCents = 0;
@@ -319,7 +321,9 @@ function chargeFields(quote: QuoteResult) {
     }
     const field: keyof typeof f = /^(One-way transport|Roundtrip|Return|Additional full delivery attempt)/.test(d)
       ? "OrderCharge"
-      : /waiting/i.test(d)
+      : /^Account adjustment/.test(d)
+        ? "ClientDiscountAmt"
+        : /waiting/i.test(d)
         ? "WaitTimeCharge"
         : /^Excess weight/.test(d)
           ? "WeightCharge"
@@ -437,7 +441,17 @@ function fuelFor(
   return basis ? { percent: Math.round(percent * 10000) / 10000, basis, name: names.join(" + ") } : null;
 }
 
-type AccountSelect = { accountNo: string; companyName: string; select: SelectData | null };
+type AccountSelect = {
+  accountNo: string;
+  companyName: string;
+  select: SelectData | null;
+  clientId: number;
+  terminalId: number;
+  /** The account's pricing scheme (its tariff), e.g. "2023 Mileage ICAT". */
+  pricingSchemeId: number;
+  /** The account's default service. */
+  serviceId: number | null;
+};
 
 /** The account's select data, loaded the way Order Entry does when the account is picked; the reserved number is released. */
 async function readAccountSelectData(accountNo: string): Promise<AccountSelect | null> {
@@ -460,6 +474,10 @@ async function readAccountSelectData(accountNo: string): Promise<AccountSelect |
       accountNo: defaults.AccountNo?.trim() || accountNo,
       companyName: defaults.CompanyName?.trim() ?? "",
       select,
+      clientId: defaults.ClientId,
+      terminalId: defaults.TerminalId ?? 0,
+      pricingSchemeId: typeof defaults.PricingSchemeId === "number" ? defaults.PricingSchemeId : 0,
+      serviceId: typeof defaults.ServiceId === "number" && defaults.ServiceId > 0 ? defaults.ServiceId : null,
     };
   } finally {
     await release(orderTrackingId);
@@ -497,6 +515,17 @@ function accountSelectData(accountNo: string): Promise<AccountSelect | null> {
  * back office doesn't answer.
  */
 export async function customerExtrasFor(accountNo: string): Promise<CustomerExtrasList | null> {
+  const data = await knownAccountData(accountNo);
+  if (!data) return null;
+  return {
+    accountNo: data.accountNo,
+    companyName: data.companyName,
+    extras: toCustomerExtras(data.select?.Extras ?? []),
+  };
+}
+
+/** The account's select data (cached), or null when Xcelerator has no such account. */
+async function knownAccountData(accountNo: string): Promise<AccountSelect | null> {
   if (!isXceleratorQuoteConfigured()) return null;
   // Order Entry's default-order call answers HTTP 500 (into Xcelerator's error log) for an
   // account no it doesn't have, so one not read lately is looked up first.
@@ -511,13 +540,105 @@ export async function customerExtrasFor(accountNo: string): Promise<CustomerExtr
     );
     if (!exists) return null;
   }
-  const data = await accountSelectData(accountNo);
-  if (!data) return null;
-  return {
-    accountNo: data.accountNo,
-    companyName: data.companyName,
-    extras: toCustomerExtras(data.select?.Extras ?? []),
-  };
+  return accountSelectData(accountNo);
+}
+
+// --- Base rate ----------------------------------------------------------------
+//
+// Every account has its own pricing scheme in Xcelerator (ICATL: "2023
+// Mileage ICAT", $36 minimum then $1.68 a mile for a car), so the ATL rate
+// sheet's base can be a little off (Brett, 2026-11-30: $38.00 on the card
+// against $38.64 in Xcelerator for 23 miles). Order Entry rates the base with
+// POST api/orderrating/getBase; the same call gives the account's base for
+// the quote. It needs no reserved order number. Mileage schemes need only the
+// miles; a zone scheme would need the addresses' zones, so the sheet's base
+// is kept for those.
+
+type BaseRating = {
+  OrderCharge?: number | null;
+  ClientDiscountAmt?: number | null;
+  OnlineDiscountAmt?: number | null;
+  PricingSchemeName?: string | null;
+  ZoningSchemeID?: number | null;
+};
+
+const BASE_CACHE_MS = 60 * 60 * 1000;
+const baseCache = new Map<string, { at: number; value: Promise<XceleratorBaseRate | null> }>();
+
+/**
+ * The account's one-way base for this vehicle and route miles, rated by
+ * Xcelerator from the account's pricing scheme as Order Entry rates it
+ * (OrderCharge), with the account discount it gives beside it (Order Entry
+ * keeps that in ClientDiscountAmt and adds it to the total as it comes).
+ * Null when it doesn't apply: no such account, no matching vehicle, a zone
+ * scheme, or no rate; throws when the back office doesn't answer.
+ */
+export async function xceleratorBaseRate(
+  accountNo: string,
+  vehicleClass: VehicleClass,
+  miles: number,
+  pickupStart: string,
+): Promise<XceleratorBaseRate | null> {
+  const data = await knownAccountData(accountNo);
+  if (!data || !data.pricingSchemeId) return null;
+  const vehicle = matchVehicle(data.select?.VehicleTypes ?? [], vehicleClass);
+  const services = data.select?.ServiceTypes ?? [];
+  const service = services.find((s) => s.Id === data.serviceId) ?? services.find((s) => s.IsDefault) ?? services[0];
+  if (!vehicle || !service) return null;
+  const pickup = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(pickupStart) ? oeTime(pickupStart) : "";
+  const key = [data.accountNo, vehicle.Id, service.Id, miles, pickup.slice(0, 10)].join("|").toUpperCase();
+  const hit = baseCache.get(key);
+  if (hit && Date.now() - hit.at < BASE_CACHE_MS) return hit.value;
+  const value = backOfficeRequest<BaseRating | null>("/api/orderrating/getBase", {
+    json: {
+      OnlyCheckServiceAvail: false,
+      PricingSchemeId: data.pricingSchemeId,
+      ClientId: data.clientId,
+      ServiceId: service.Id,
+      VehicleId: vehicle.Id,
+      TerminalId: data.terminalId,
+      DCsegment_Override: false,
+      OrderTrackingId: 0,
+      AltOrderId: 0,
+      OverRide: 0,
+      OverRideMileage: true,
+      RoundTrip: false,
+      OnlineUserId: 0,
+      OrderScreen: "NEW",
+      PStreet: "",
+      PCity: "",
+      PState: "",
+      PZip: "",
+      DStreet: "",
+      DCity: "",
+      DState: "",
+      DZip: "",
+      PickupTargetFrom: pickup,
+      PickupTargetTo: pickup,
+      MileageTotal: miles,
+      PrimaryDriverId: 0,
+    },
+  }).then(
+    (rating): XceleratorBaseRate | null => {
+      const charge = Number(rating?.OrderCharge ?? 0);
+      if (!rating || !(charge > 0) || (rating.ZoningSchemeID ?? 0) > 0) return null;
+      const adjustment = Number(rating.ClientDiscountAmt ?? 0) + Number(rating.OnlineDiscountAmt ?? 0);
+      return {
+        accountNo: data.accountNo,
+        cents: Math.round(charge * 100),
+        adjustmentCents: Math.round(adjustment * 100),
+        scheme: rating.PricingSchemeName?.trim() || "pricing scheme",
+        vehicleName: vehicle.VehicleName,
+        serviceName: service.ServiceName,
+      };
+    },
+    (err) => {
+      baseCache.delete(key);
+      throw err;
+    },
+  );
+  baseCache.set(key, { at: Date.now(), value });
+  return value;
 }
 
 // Fuel surcharges change weekly at most; an account's are kept for an hour so
@@ -760,7 +881,8 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
       AfterHoursCharge: cents(charges.AfterHoursCharge),
       MiscCharge: cents(miscCents),
       MiscChargeDtl: miscDetail,
-      ClientDiscountAmt: 0,
+      // The account discount Xcelerator rated with the base, where Order Entry keeps it.
+      ClientDiscountAmt: cents(charges.ClientDiscountAmt),
       OnlineDiscountAmt: 0,
       OtherChg1: 0,
       OtherChg2: 0,

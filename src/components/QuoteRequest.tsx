@@ -1623,9 +1623,11 @@ export function QuoteRequest({
               </li>
             ))}
           </ul>
-          {calc.quote.priceList && (
+          {(calc.quote.baseRate || calc.quote.priceList) && (
             <p className="mt-2 text-xs text-indigo-700 dark:text-indigo-300">
-              Extras priced from {accountLabel(calc.quote.priceList)}&apos;s own extras list in Xcelerator.
+              {calc.quote.baseRate &&
+                `Base rate from ${calc.quote.baseRate.accountNo}'s "${calc.quote.baseRate.scheme}" pricing in Xcelerator. `}
+              {calc.quote.priceList && `Extras priced from ${accountLabel(calc.quote.priceList)}'s own extras list in Xcelerator.`}
             </p>
           )}
           {calc.quote.warnings.map((warning) => (

@@ -336,7 +336,7 @@ const TOOLS: Tool[] = [
     name: "calculate_quote",
     title: "Calculate quote",
     description:
-      "Prices a shipment on the rate sheet and drafts the reply giving the customer that price. With inputs.accountNo, the extras on that customer's own Xcelerator list are priced from it. Nothing is saved.",
+      "Prices a shipment on the rate sheet and drafts the reply giving the customer that price. With inputs.accountNo, the base is that customer's own rate from Xcelerator (its pricing scheme) and the extras on its Xcelerator list are priced from it. Nothing is saved.",
     inputSchema: {
       type: "object",
       properties: {

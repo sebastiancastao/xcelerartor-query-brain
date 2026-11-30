@@ -328,6 +328,21 @@ export type QuoteResult = {
   warnings: string[];
   /** The account whose extras list priced the extras; null or absent when the rate sheet priced them all. */
   priceList?: { accountNo: string; companyName: string } | null;
+  /** The account's base rate from Xcelerator that priced the transport; null or absent when the rate sheet's base did. */
+  baseRate?: { accountNo: string; scheme: string; cents: number } | null;
+};
+
+/** An account's one-way base for a shipment, rated by Xcelerator from the account's own pricing scheme. */
+export type XceleratorBaseRate = {
+  accountNo: string;
+  /** The one-way base in cents (Order Entry's OrderCharge). */
+  cents: number;
+  /** The account discount Order Entry adds beside it (ClientDiscountAmt, as it comes), in cents. */
+  adjustmentCents: number;
+  /** The pricing scheme's name, e.g. "2023 Mileage ICAT". */
+  scheme: string;
+  vehicleName: string;
+  serviceName: string;
 };
 
 export function formatCents(cents: number, currency = "USD"): string {
