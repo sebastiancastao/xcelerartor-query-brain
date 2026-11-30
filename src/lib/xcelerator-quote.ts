@@ -114,21 +114,31 @@ export async function suggestXceleratorAccount(
     if (name.length >= 3 && !/^\d/.test(name)) terms.add(name);
   }
   const searches = [...terms].slice(0, 3).map((t) => getClients(t, "CompanyName").catch(() => []));
-  // The company-name search is a plain prefix, so "icatl" misses "ICAT Logistics"; account
-  // numbers are usually the name's first letters, so the domain's start is tried there too
-  // (icatlogistics.com > ICATL).
-  if (fromDomain) searches.unshift(getClients(root.slice(0, 5), "AccountNo").catch(() => []));
+  // The company-name search is a plain prefix, so "icatl" misses "ICAT Logistics" and nothing
+  // typed from a domain finds "B&H Worldwide"; account numbers are usually the name's first
+  // letters, so the domain's start is tried there too, five and three letters
+  // (icatlogistics.com > ICATL, bhworldwide.com > BHWW).
+  if (fromDomain) {
+    for (const length of new Set([5, 3])) {
+      searches.unshift(getClients(root.slice(0, length), "AccountNo").catch(() => []));
+    }
+  }
   const found = await Promise.all(searches);
   const seen = new Set<number>();
   const candidates = found.flat().filter((a) => !seen.has(a.clientId) && seen.add(a.clientId)).slice(0, 8);
-  // The domain names the account when the account's name starts with the whole domain
-  // ("piedmont" > Piedmont Healthcare, "icatlogistics" > ICAT Logistics, Inc.) or the domain
-  // starts with the account's first word ("questdiagnostics" > Quest Diagnostics).
+  // The domain names the account when the account's name, punctuation dropped, starts with
+  // the whole domain ("piedmont" > Piedmont Healthcare, "icatlogistics" > ICAT Logistics,
+  // Inc., "bhworldwide" > B&H Worldwide), the domain starts with the account's first word
+  // ("questdiagnostics" > Quest Diagnostics), or the domain is the account no ("bhww" > BHWW).
   const byDomain = fromDomain
     ? candidates.filter((a) => {
         const name = squash(a.companyName);
         const firstWord = squash(a.companyName.split(/\s+/)[0] ?? "");
-        return name.startsWith(root) || (firstWord.length >= 4 && root.startsWith(firstWord));
+        return (
+          name.startsWith(root) ||
+          (firstWord.length >= 4 && root.startsWith(firstWord)) ||
+          squash(a.accountNo) === root
+        );
       })
     : [];
   return { account: byDomain.length === 1 ? byDomain[0] : null, candidates };
