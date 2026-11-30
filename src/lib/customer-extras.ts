@@ -19,6 +19,8 @@ export type XceleratorExtraRow = {
   /** Dollars, sent as a string ("100.00"). */
   MinAmount?: string | number | null;
   MaxAmount?: string | number | null;
+  /** How many an order or quote has; 0 on an account's plain list. */
+  ExtraCount?: number | string | null;
 };
 
 export type CustomerExtraType = "unit" | "flat" | "percent";

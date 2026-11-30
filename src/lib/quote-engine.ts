@@ -175,30 +175,42 @@ function withCustomerExtras(
     { ...pricing, fuelPercent: 0, fuelBasis: null },
     shipment,
   );
-  const charges: Charge[] = [...sheetCharges];
+  const charges: Line[] = [...sheetCharges];
   const tag = `${list.accountNo} list`;
   const usd = (cents: number) => formatCents(cents);
   let transportCents = snapshot.transportCents;
-  const lines: Charge[] = [];
-  const add = (description: string, rateCents: number, quantity = 1) => {
-    if (rateCents > 0 && quantity > 0) lines.push({ description, quantity, rateCents });
+  const lines: Line[] = [];
+  const add = (description: string, rateCents: number, quantity: number, listExtra: Line["listExtra"]) => {
+    if (rateCents > 0 && quantity > 0) lines.push({ description, quantity, rateCents, listExtra });
   };
 
-  /** A per-unit, flat or percentage extra for `count` units (1 for flat and percentage ones). */
+  /**
+   * A per-unit, flat or percentage extra for `count` units (1 for flat and
+   * percentage ones), tagged with the extra and count Xcelerator keeps for it
+   * (as Order Entry does: units for a per-unit extra, 1 otherwise).
+   */
   const addExtra = (extra: CustomerExtra, count: number, what = extra.name) => {
     if (count <= 0) return;
-    if (extra.type === "flat") return add(`${what} · ${tag}`, Math.round(extra.amount * 100));
+    const once = { id: extra.id, count: 1 };
+    if (extra.type === "flat") return add(`${what} · ${tag}`, Math.round(extra.amount * 100), 1, once);
     if (extra.type === "percent") {
       return add(
         `${what} · ${extra.amount}% of transport charges (${usd(transportCents)}) · ${tag}`,
         Math.round((transportCents * Math.round(extra.amount * 100)) / 10000),
+        1,
+        once,
       );
     }
+    const units = { id: extra.id, count };
     const { cents, limited } = unitExtraCents(extra, count);
-    if (!limited && Number.isInteger(count)) return add(`${what} · ${usd(Math.round(extra.amount * 100))}/u · ${tag}`, Math.round(extra.amount * 100), count);
+    if (!limited && Number.isInteger(count)) {
+      return add(`${what} · ${usd(Math.round(extra.amount * 100))}/u · ${tag}`, Math.round(extra.amount * 100), count, units);
+    }
     add(
       `${what} · ${count} × ${usd(Math.round(extra.amount * 100))}${limited ? ` · ${usd(cents)} ${limited === "min" ? "minimum" : "maximum"}` : ""} · ${tag}`,
       cents,
+      1,
+      units,
     );
   };
 
@@ -264,8 +276,13 @@ function withCustomerExtras(
   return {
     totalCents,
     currency: "USD",
-    charges: charges.map(({ description, quantity, rateCents }) => ({ description, quantity, rateCents })),
+    charges: charges.map(({ description, quantity, rateCents, listExtra }) =>
+      listExtra ? { description, quantity, rateCents, listExtra } : { description, quantity, rateCents },
+    ),
     warnings,
     priceList: { accountNo: list.accountNo, companyName: list.companyName },
   };
 }
+
+/** A charge line, with the customer's extra it prices when it is one. */
+type Line = Charge & { listExtra?: { id: number; count: number } };

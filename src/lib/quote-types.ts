@@ -309,7 +309,17 @@ export type QuoteInputs = {
 /** An extra from the customer's Xcelerator list: its ExtraId and how many (1 for a flat or percentage one). */
 export type ChosenCustomerExtra = { id: number; count: number };
 
-export type QuoteCharge = { description: string; quantity: number; rateCents: number };
+export type QuoteCharge = {
+  description: string;
+  quantity: number;
+  rateCents: number;
+  /**
+   * The extra on the customer's Xcelerator list this line prices, and the
+   * count Xcelerator keeps for it, so a saved quote shows it in Order
+   * Entry's Extras box. Absent on rate-sheet lines.
+   */
+  listExtra?: { id: number; count: number };
+};
 
 export type QuoteResult = {
   totalCents: number;
