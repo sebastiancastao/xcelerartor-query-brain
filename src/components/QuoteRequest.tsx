@@ -4,7 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { InquiryEmail } from "@/lib/agent";
 import { insertIntoMissiveReply, openLinkInNewTab } from "@/components/MissiveEmailSense";
-import { XceleratorQuoteSave } from "@/components/XceleratorQuoteSave";
+import { XceleratorQuoteSave, accountLabel } from "@/components/XceleratorQuoteSave";
+import {
+  customerExtraPrice,
+  listExtraFor,
+  type CustomerExtrasList,
+  type QuoteCustomerLookup,
+} from "@/lib/customer-extras";
 import {
   BOX_TRUCK_ONLY_EXTRAS,
   DEFAULT_FUEL_SURCHARGES,
@@ -34,7 +40,7 @@ import {
   type Trip,
   type VehicleClass,
 } from "@/lib/quote-types";
-import type { XceleratorFuelSurcharges } from "@/lib/xcelerator-quote";
+import type { XceleratorAccount, XceleratorFuelSurcharges } from "@/lib/xcelerator-quote";
 
 type Form = {
   pickupAddress: string;
@@ -58,6 +64,8 @@ type Form = {
   helper: boolean;
   helperHours: string;
   helperRate: string;
+  /** Extras from the customer's own Xcelerator list beyond the rate-sheet items: ExtraId → how many ("1" for a ticked one). */
+  customerExtras: Record<number, string>;
   // Which values were worked out rather than stated by the email or typed by
   // the CSR; worked-out ones follow the inputs they depend on.
   /** Picked by the sizing rules; re-picked when the weight changes. */
@@ -106,6 +114,33 @@ type FuelState =
   | { status: "ready"; table: XceleratorFuelSurcharges }
   /** Xcelerator has none, isn't connected, or didn't answer: the default for the vehicle is used. */
   | { status: "unavailable"; message: string };
+
+/**
+ * The customer the quote is for: its Xcelerator account, whose own extras
+ * list prices the extras it has (every account has its own prices), and
+ * where the quote is saved.
+ */
+type CustomerState =
+  | { status: "loading" }
+  /** The back office isn't connected here: everything is priced on the rate sheet and no account is shown. */
+  | { status: "unavailable" }
+  | {
+      status: "ready";
+      account: XceleratorAccount | null;
+      /** Likely accounts to pick from, when the sender's isn't clear. */
+      candidates: XceleratorAccount[];
+      /** Matched from the sender's email address rather than picked on the card. */
+      auto: boolean;
+      list: CustomerExtrasList | null;
+      listLoading: boolean;
+      /** Why there is no account or list, when there isn't. */
+      message: string | null;
+    };
+
+/** Whether the card offers a rate-sheet extra for this vehicle: the sheet has lift gates and pallet jacks on box trucks only, a customer's own list may not. */
+function extraOffered(extra: QuoteExtra, boxTruck: boolean, list: CustomerExtrasList | null): boolean {
+  return boxTruck || !BOX_TRUCK_ONLY_EXTRAS.includes(extra) || listExtraFor(list, extra) !== null;
+}
 
 /** The fuel surcharge for a vehicle: Xcelerator's current one, else the default. */
 function fuelChoice(
@@ -170,13 +205,19 @@ function num(value: string): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-/** The inputs to price, or the names of the fields still to fill in. */
-function buildInputs(form: Form): { inputs: QuoteInputs } | { missing: string[] } {
+/**
+ * The inputs to price, or the names of the fields still to fill in. With the
+ * customer's extras `list`, its extras are priced from it (the server reads
+ * the list again; the card only says which account and what was picked).
+ */
+function buildInputs(form: Form, list: CustomerExtrasList | null): { inputs: QuoteInputs } | { missing: string[] } {
   const miles = num(form.miles);
   const weight = num(form.weight);
   const fuelPercent = num(form.fuelPercent);
   const capacity = num(form.capacity);
   const boxTruck = form.vehicleClass === "box-truck";
+  // A second person on the customer's list has its own price and no vehicle rule.
+  const listHelper = listExtraFor(list, "helper");
   const missing: string[] = [];
   if (!form.vehicleClass) missing.push("vehicle");
   if (miles === null) missing.push("route miles");
@@ -187,12 +228,20 @@ function buildInputs(form: Form): { inputs: QuoteInputs } | { missing: string[] 
   if (fuelPercent === null) missing.push("fuel surcharge %");
   if (!form.fuelBasis) missing.push("fuel surcharge basis");
   const helperHours = form.helper ? num(form.helperHours) : 0;
-  const helperRate = form.helper ? num(form.helperRate) : null;
+  const helperRate = form.helper && !listHelper ? num(form.helperRate) : null;
   if (form.helper) {
-    if (!boxTruck) missing.push("a box truck (the sheet offers a second person with box trucks only)");
+    if (!boxTruck && !listHelper) missing.push("a box truck (the sheet offers a second person with box trucks only)");
     if (!helperHours) missing.push("helper hours");
-    if (!helperRate) missing.push("helper hourly rate (priced by quote)");
+    if (!helperRate && !listHelper) missing.push("helper hourly rate (priced by quote)");
   }
+  const customerExtras = list
+    ? Object.entries(form.customerExtras).flatMap(([id, value]) => {
+        const extra = list.extras.find((e) => e.id === Number(id));
+        const count = num(value);
+        if (!extra || extra.sheetItem || !count) return [];
+        return [{ id: extra.id, count: extra.type === "unit" ? count : 1 }];
+      })
+    : [];
   if (
     missing.length > 0 ||
     !form.vehicleClass ||
@@ -214,7 +263,7 @@ function buildInputs(form: Form): { inputs: QuoteInputs } | { missing: string[] 
       fuelPercent,
       fuelBasis: form.fuelBasis,
       trip: form.trip,
-      extras: form.extras.filter((extra) => boxTruck || !BOX_TRUCK_ONLY_EXTRAS.includes(extra)),
+      extras: form.extras.filter((extra) => extraOffered(extra, boxTruck, list)),
       dryIcePounds: num(form.dryIcePounds) ?? 0,
       pickupWaitMinutes: num(form.pickupWait) ?? 0,
       deliveryWaitMinutes: num(form.deliveryWait) ?? 0,
@@ -222,6 +271,8 @@ function buildInputs(form: Form): { inputs: QuoteInputs } | { missing: string[] 
       airportRecoveryAttempts: Math.round(num(form.recoveryAttempts) ?? 0),
       helperHours: helperHours ?? 0,
       helperHourlyRate: helperRate,
+      accountNo: list?.accountNo ?? null,
+      customerExtras,
     },
   };
 }
@@ -275,6 +326,7 @@ function initialForm(detection: QuoteRequestDetection): Form {
     helper,
     helperHours: f.helperHours?.toString() ?? "",
     helperRate: "",
+    customerExtras: {},
     vehicleAuto: !f.vehicleClass,
     capacityAuto: true,
     // A surcharge the email states stays put when the vehicle changes.
@@ -409,28 +461,213 @@ export function QuoteRequest({
   const [fuelDefaults, setFuelDefaults] = useState<FuelSurchargeDefaults>(
     () => detection.fuel?.defaults ?? DEFAULT_FUEL_SURCHARGES,
   );
+  // The customer's account and its own extras list, looked up from the sender on opening.
+  const [customer, setCustomer] = useState<CustomerState>({ status: "loading" });
+  const customerList = customer.status === "ready" ? customer.list : null;
+  /** The account picker is open (to change the account, or because the card asked for one). */
+  const [picking, setPicking] = useState(false);
+  const [accountQuery, setAccountQuery] = useState("");
+  const [accountResults, setAccountResults] = useState<XceleratorAccount[] | null>(null);
+  const [accountSearchError, setAccountSearchError] = useState("");
+  const customerRowRef = useRef<HTMLDivElement>(null);
+  const accountSearchRef = useRef<HTMLInputElement>(null);
   const seqRef = useRef(0);
   const milesSeqRef = useRef(0);
+  const customerSeqRef = useRef(0);
   // The form as it is now, for work that finishes after the CSR may have typed more.
   const formRef = useRef(form);
   useEffect(() => {
     formRef.current = form;
   }, [form]);
+  // The customer's extras list as it is now, for work that finishes later.
+  const listRef = useRef<CustomerExtrasList | null>(null);
   // The lookups the first automatic pricing waits for.
-  const autoRef = useRef({ miles: milesLookup.status === "loading", fuel: true, done: false });
+  const autoRef = useRef({ miles: milesLookup.status === "loading", fuel: true, customer: true, done: false });
+
+  function update(patch: Partial<Form>) {
+    setForm((prev) => ({ ...prev, ...patch }));
+  }
+
+  /** Xcelerator's (else the default) fuel surcharge for the form's vehicle, while the CSR hasn't typed their own. */
+  function withFuel(prev: Form, table: XceleratorFuelSurcharges | null, defaults: FuelSurchargeDefaults): Form {
+    const choice = prev.fuelAuto ? fuelChoice(prev.vehicleClass, table, defaults) : null;
+    return choice ? { ...prev, fuelPercent: String(choice.entry.percent), fuelBasis: choice.entry.basis } : prev;
+  }
+
+  /** The form with another vehicle: its capacity follows, and the fuel surcharge unless typed on this card. */
+  function withVehicle(prev: Form, vehicleClass: VehicleClass | ""): Form {
+    const next: Form = {
+      ...prev,
+      vehicleClass,
+      capacity: vehicleClass ? capacityFor(vehicleClass) : "",
+      capacityAuto: true,
+    };
+    return withFuel(next, fuel.status === "ready" ? fuel.table : null, fuelDefaults);
+  }
+
+  function changePlace(patch: Pick<Partial<Form>, "pickupAddress" | "deliveryAddress">) {
+    update(patch);
+    // Miles fetched for the old places no longer apply; a lookup still running is dropped.
+    milesSeqRef.current += 1;
+    setMilesLookup({ status: "idle" });
+  }
+
+  function sizingLoad(
+    weight: number | null,
+    extras: QuoteExtra[],
+    helper: boolean,
+    list: CustomerExtrasList | null,
+  ): LoadForSizing {
+    // The rate sheet offers a second person with box trucks only; a customer's own list prices one on any vehicle.
+    return { weight, pallets: fields.pallets, truckItem: estimates.truckItem, extras, helper: helper && !listExtraFor(list, "helper") };
+  }
 
   /** Prices the quote once every lookup started on opening has answered, if nothing is missing. */
-  function settleAuto(which: "miles" | "fuel", next: Form) {
+  function settleAuto(which: "miles" | "fuel" | "customer", next: Form) {
     const auto = autoRef.current;
     if (auto.done) return;
     auto[which] = false;
-    if (auto.miles || auto.fuel) return;
+    if (auto.miles || auto.fuel || auto.customer) return;
     auto.done = true;
-    if ("inputs" in buildInputs(next)) {
+    if ("inputs" in buildInputs(next, listRef.current)) {
       setCalc({ status: "loading" });
       void runCalculation(next);
     }
   }
+
+  /**
+   * Sets the customer, and with a new extras list re-sizes a vehicle the
+   * sizing rules picked (a second person on the customer's list doesn't need
+   * a box truck the way the rate sheet's does).
+   */
+  function putCustomer(next: CustomerState) {
+    const list = next.status === "ready" ? next.list : null;
+    const changed = list !== listRef.current;
+    listRef.current = list;
+    setCustomer(next);
+    if (changed) {
+      applyNow((prev) => {
+        if (!prev.vehicleAuto) return prev;
+        const { vehicleClass } = pickVehicle(sizingLoad(num(prev.weight), prev.extras, prev.helper, list));
+        return vehicleClass !== prev.vehicleClass ? withVehicle(prev, vehicleClass) : prev;
+      });
+    }
+  }
+
+  /** The sender's account in Xcelerator and its extras list, looked up once on opening. */
+  async function lookUpCustomer(current: Form) {
+    const seq = ++customerSeqRef.current;
+    const failed = (message: string): CustomerState => ({
+      status: "ready",
+      account: null,
+      candidates: [],
+      auto: false,
+      list: null,
+      listLoading: false,
+      message,
+    });
+    try {
+      const res = await fetch("/api/web-agent/quote/customer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          senderEmail: email.from,
+          pickupAddress: current.pickupAddress.trim() || null,
+          deliveryAddress: current.deliveryAddress.trim() || null,
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as (Partial<QuoteCustomerLookup> & { error?: string }) | null;
+      if (seq !== customerSeqRef.current) return;
+      if (res.status === 501) putCustomer({ status: "unavailable" });
+      else if (!res.ok || !data) putCustomer(failed(data?.error ?? `Couldn't look up the customer in Xcelerator (${res.status})`));
+      else {
+        putCustomer({
+          status: "ready",
+          account: data.account ?? null,
+          candidates: data.candidates ?? [],
+          auto: Boolean(data.account),
+          list: data.list ?? null,
+          listLoading: false,
+          message: data.reason ?? null,
+        });
+      }
+    } catch {
+      if (seq === customerSeqRef.current) putCustomer(failed("Couldn't reach Xcelerator for the customer's account"));
+    } finally {
+      settleAuto("customer", formRef.current);
+    }
+  }
+
+  /** Another account for the quote (or none): its extras list is read and the quote re-priced with it. */
+  async function chooseAccount(account: XceleratorAccount | null) {
+    const seq = ++customerSeqRef.current;
+    const candidates = customer.status === "ready" ? customer.candidates : [];
+    const base = { status: "ready" as const, account, candidates, auto: false };
+    setPicking(false);
+    setAccountQuery("");
+    setAccountResults(null);
+    // Extras picked from the old account's list don't carry over.
+    applyNow((prev) => ({ ...prev, customerExtras: {} }));
+    putCustomer({ ...base, list: null, listLoading: Boolean(account), message: null });
+    if (account) {
+      let next: CustomerState;
+      try {
+        const res = await fetch("/api/web-agent/quote/customer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accountNo: account.accountNo }),
+        });
+        const data = (await res.json().catch(() => null)) as (Partial<QuoteCustomerLookup> & { error?: string }) | null;
+        next = res.ok
+          ? { ...base, account: data?.account ?? account, list: data?.list ?? null, listLoading: false, message: data?.reason ?? null }
+          : { ...base, list: null, listLoading: false, message: data?.error ?? `Couldn't read its extras list (${res.status})` };
+      } catch {
+        next = { ...base, list: null, listLoading: false, message: "Couldn't reach Xcelerator for its extras list" };
+      }
+      if (seq !== customerSeqRef.current) return;
+      putCustomer(next);
+    }
+    reprice();
+  }
+
+  /** Re-prices with the customer now chosen, once the card has priced (or tried to) and nothing is missing. */
+  function reprice() {
+    if (!autoRef.current.done) return;
+    const next = formRef.current;
+    if (!("inputs" in buildInputs(next, listRef.current))) return;
+    setCalc({ status: "loading" });
+    setInsert({ status: "idle" });
+    void runCalculation(next);
+  }
+
+  /** Opens the account picker at the top of the card. */
+  function openAccountPicker() {
+    setPicking(true);
+    customerRowRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => accountSearchRef.current?.focus(), 300);
+  }
+
+  // Account search as the CSR types.
+  useEffect(() => {
+    const q = accountQuery.trim();
+    if (q.length < 2) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/web-agent/quote/xcelerator/accounts?q=${encodeURIComponent(q)}`);
+        const data = (await res.json().catch(() => null)) as { accounts?: XceleratorAccount[]; error?: string } | null;
+        if (cancelled) return;
+        setAccountResults(res.ok ? (data?.accounts ?? []) : []);
+        setAccountSearchError(res.ok ? "" : (data?.error ?? "The account search failed."));
+      } catch {
+        if (!cancelled) setAccountSearchError("The account search failed.");
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [accountQuery]);
 
   /** Applies a change to the form now and to `formRef`, so a lookup answering right after sees it. */
   function applyNow(change: (prev: Form) => Form): Form {
@@ -441,7 +678,7 @@ export function QuoteRequest({
   }
 
   async function runCalculation(current: Form) {
-    const built = buildInputs(current);
+    const built = buildInputs(current, listRef.current);
     if (!("inputs" in built)) return;
     const seq = ++seqRef.current;
     try {
@@ -577,50 +814,24 @@ export function QuoteRequest({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     else void lookUpFuel(form);
     if (milesLookup.status === "loading") void lookUpMiles(form, true);
+    void lookUpCustomer(form);
     // Runs once for the email this card was opened for.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function update(patch: Partial<Form>) {
-    setForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  /** Xcelerator's (else the default) fuel surcharge for the form's vehicle, while the CSR hasn't typed their own. */
-  function withFuel(prev: Form, table: XceleratorFuelSurcharges | null, defaults: FuelSurchargeDefaults): Form {
-    const choice = prev.fuelAuto ? fuelChoice(prev.vehicleClass, table, defaults) : null;
-    return choice ? { ...prev, fuelPercent: String(choice.entry.percent), fuelBasis: choice.entry.basis } : prev;
-  }
-
-  /** The form with another vehicle: its capacity follows, and the fuel surcharge unless typed on this card. */
-  function withVehicle(prev: Form, vehicleClass: VehicleClass | ""): Form {
-    const next: Form = {
-      ...prev,
-      vehicleClass,
-      capacity: vehicleClass ? capacityFor(vehicleClass) : "",
-      capacityAuto: true,
-    };
-    return withFuel(next, fuel.status === "ready" ? fuel.table : null, fuelDefaults);
-  }
-
-  function changePlace(patch: Pick<Partial<Form>, "pickupAddress" | "deliveryAddress">) {
-    update(patch);
-    // Miles fetched for the old places no longer apply; a lookup still running is dropped.
-    milesSeqRef.current += 1;
-    setMilesLookup({ status: "idle" });
-  }
-
-  function sizingLoad(weight: number | null, extras: QuoteExtra[], helper: boolean): LoadForSizing {
-    return { weight, pallets: fields.pallets, truckItem: estimates.truckItem, extras, helper };
-  }
-
   function toggleHelper(helper: boolean) {
     setForm((prev) => {
       const next: Form = { ...prev, helper };
-      // A vehicle the sizing rules picked follows: a second person needs a box truck.
+      // A vehicle the sizing rules picked follows: on the rate sheet a second person needs a box truck.
       if (!prev.vehicleAuto) return next;
-      const { vehicleClass } = pickVehicle(sizingLoad(num(prev.weight), prev.extras, helper));
+      const { vehicleClass } = pickVehicle(sizingLoad(num(prev.weight), prev.extras, helper, customerList));
       return vehicleClass !== prev.vehicleClass ? withVehicle(next, vehicleClass) : next;
     });
+  }
+
+  /** How many of an extra from the customer's list ("" for none). */
+  function setCustomerExtra(id: number, value: string) {
+    setForm((prev) => ({ ...prev, customerExtras: { ...prev.customerExtras, [id]: value } }));
   }
 
   function changeVehicle(vehicleClass: VehicleClass | "") {
@@ -632,7 +843,7 @@ export function QuoteRequest({
       const next: Form = { ...prev, weight, weightAuto: false };
       // A vehicle the sizing rules picked is re-sized for the new weight.
       if (!prev.vehicleAuto) return next;
-      const { vehicleClass } = pickVehicle(sizingLoad(num(weight), prev.extras, prev.helper));
+      const { vehicleClass } = pickVehicle(sizingLoad(num(weight), prev.extras, prev.helper, customerList));
       return vehicleClass !== prev.vehicleClass ? withVehicle(next, vehicleClass) : next;
     });
   }
@@ -691,9 +902,30 @@ export function QuoteRequest({
     }
   }
 
-  const built = buildInputs(form);
+  const built = buildInputs(form, customerList);
   const missing = "missing" in built ? built.missing : [];
   const boxTruck = form.vehicleClass === "box-truck";
+  // The customer's own prices for the rate-sheet items it lists, and the rest of its list.
+  const listAccount = customerList?.accountNo ?? "";
+  const listHelper = listExtraFor(customerList, "helper");
+  const listRecovery = listExtraFor(customerList, "airportRecovery");
+  const listAttempt = listExtraFor(customerList, "deliveryAttempt");
+  const otherListExtras = customerList?.extras.filter((e) => !e.sheetItem) ?? [];
+  const customerAccount = customer.status === "ready" ? customer.account : null;
+  const customerNote =
+    customer.status !== "ready"
+      ? null
+      : customer.listLoading
+        ? `Reading ${customer.account?.accountNo}'s extras list from Xcelerator…`
+        : customer.list
+          ? `Extras are priced from its own Xcelerator list (${customer.list.extras.length} extras); anything not on it uses the ATL rate sheet.`
+          : customer.account
+            ? `${customer.message ?? "Its extras list couldn't be read"}, so extras use the ATL rate sheet.`
+            : `${customer.message ? `${customer.message.replace(/\.+$/, "")}. ` : ""}${
+                customer.candidates.length > 0 ? "Pick the customer's account" : "No account matched the sender; search for it"
+              } to price extras from its own Xcelerator list. Until then they use the ATL rate sheet.`;
+  const pickerOpen = customer.status === "ready" && (picking || !customer.account);
+  const accountChoices = accountQuery.trim().length >= 2 && accountResults ? accountResults : customer.status === "ready" ? customer.candidates : [];
   const notInEmail = [
     !fields.pickupAddress && "pickup place",
     !fields.deliveryAddress && "delivery place",
@@ -705,7 +937,7 @@ export function QuoteRequest({
   const weightNow = num(form.weight);
   const capacityNow = num(form.capacity);
   const overCapacity = !boxTruck && weightNow !== null && capacityNow !== null && weightNow > capacityNow;
-  const sized = pickVehicle(sizingLoad(weightNow, form.extras, form.helper));
+  const sized = pickVehicle(sizingLoad(weightNow, form.extras, form.helper, customerList));
   const freeWait = boxTruck ? 60 : 15;
   const vehicleWhy = sized.vehicleClass === form.vehicleClass ? sized.reason : "by the sizing rules";
   const deliveryMinutes = Math.max(120, (form.driveMinutes ?? 0) + 60);
@@ -744,6 +976,11 @@ export function QuoteRequest({
           : capacityNow !== null && `Capacity: ${capacityNow.toLocaleString("en-US")} lb, the figure saved in this browser for a ${vehicleName}`
       : null;
   const workedOut = [
+    customer.status === "ready" &&
+      customer.auto &&
+      customer.account &&
+      customer.list &&
+      `Customer: ${accountLabel(customer.account)}, matched from the sender's email address; extras use its own Xcelerator prices`,
     form.vehicleAuto && form.vehicleClass && `Vehicle: ${VEHICLE_LABELS[form.vehicleClass]} (${vehicleWhy})`,
     form.weightAuto &&
       `Weight: about ${Number(form.weight).toLocaleString("en-US")} lb${estimates.weightReason ? ` (${estimates.weightReason})` : ""}`,
@@ -844,6 +1081,95 @@ export function QuoteRequest({
         }}
         className="mt-4 flex flex-col gap-4"
       >
+        {customer.status !== "unavailable" && (
+          <div
+            ref={customerRowRef}
+            className="flex flex-col gap-1.5 rounded-xl border border-zinc-200 px-3 py-2 text-sm dark:border-zinc-800"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">Customer</span>
+              {customer.status === "loading" ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
+                  <span className="h-3 w-3 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600 dark:border-indigo-900 dark:border-t-indigo-400" />
+                  Looking up the sender&apos;s account in Xcelerator…
+                </span>
+              ) : customerAccount ? (
+                <>
+                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-medium text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+                    {accountLabel(customerAccount)}
+                  </span>
+                  {!picking && (
+                    <button
+                      type="button"
+                      onClick={openAccountPicker}
+                      className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      Change
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span className="text-xs text-zinc-500 dark:text-zinc-400">No account chosen</span>
+              )}
+            </div>
+            {customerNote && <span className="text-xs text-zinc-500 dark:text-zinc-400">{customerNote}</span>}
+            {pickerOpen && (
+              <div className="flex flex-col gap-1.5">
+                <input
+                  ref={accountSearchRef}
+                  type="search"
+                  value={accountQuery}
+                  onChange={(e) => setAccountQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    // Enter here searches; it must not submit the quote form.
+                    if (e.key === "Enter") e.preventDefault();
+                  }}
+                  placeholder="Search an account by name or number"
+                  className={inputClass}
+                />
+                {accountSearchError && <span className="text-xs text-red-600 dark:text-red-400">{accountSearchError}</span>}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {accountChoices.map((a) => (
+                    <button
+                      key={a.clientId}
+                      type="button"
+                      onClick={() => void chooseAccount(a)}
+                      className="rounded-full border border-zinc-300 px-2.5 py-0.5 text-xs text-zinc-700 hover:border-indigo-400 hover:text-indigo-700 dark:border-zinc-700 dark:text-zinc-300 dark:hover:text-indigo-300"
+                    >
+                      {accountLabel(a)}
+                    </button>
+                  ))}
+                  {accountQuery.trim().length >= 2 && accountResults?.length === 0 && (
+                    <span className="text-xs text-zinc-500 dark:text-zinc-400">No account starts with that.</span>
+                  )}
+                  {customerAccount && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void chooseAccount(null)}
+                        className="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                      >
+                        No account (rate sheet prices)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPicking(false);
+                          setAccountQuery("");
+                          setAccountResults(null);
+                        }}
+                        className="text-xs font-medium text-zinc-500 hover:underline dark:text-zinc-400"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="grid gap-3 sm:grid-cols-2">
           <Labeled label="Pickup from">
             <input
@@ -1033,17 +1359,25 @@ export function QuoteRequest({
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {QUOTE_EXTRAS.filter((extra) => boxTruck || !BOX_TRUCK_ONLY_EXTRAS.includes(extra)).map((extra) => (
-            <label key={extra} className="inline-flex items-center gap-1.5 text-sm text-zinc-700 dark:text-zinc-300">
-              <input
-                type="checkbox"
-                checked={form.extras.includes(extra)}
-                onChange={() => toggleExtra(extra)}
-                className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
-              />
-              {QUOTE_EXTRA_LABELS[extra]}
-            </label>
-          ))}
+          {QUOTE_EXTRAS.filter((extra) => extraOffered(extra, boxTruck, customerList)).map((extra) => {
+            const own = listExtraFor(customerList, extra);
+            return (
+              <label
+                key={extra}
+                title={own ? `"${own.name}" on ${listAccount}'s extras list in Xcelerator` : undefined}
+                className="inline-flex items-center gap-1.5 text-sm text-zinc-700 dark:text-zinc-300"
+              >
+                <input
+                  type="checkbox"
+                  checked={form.extras.includes(extra)}
+                  onChange={() => toggleExtra(extra)}
+                  className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
+                />
+                {QUOTE_EXTRA_LABELS[extra]}
+                {own && <span className="text-xs text-indigo-700 dark:text-indigo-300">{customerExtraPrice(own)}</span>}
+              </label>
+            );
+          })}
           <label className="inline-flex items-center gap-1.5 text-sm text-zinc-700 dark:text-zinc-300">
             Dry ice (lb)
             <input
@@ -1064,8 +1398,57 @@ export function QuoteRequest({
               className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
             />
             Second person (helper)
+            {listHelper && (
+              <span className="text-xs text-indigo-700 dark:text-indigo-300" title={`"${listHelper.name}" on ${listAccount}'s extras list`}>
+                {customerExtraPrice(listHelper)}
+              </span>
+            )}
           </label>
         </div>
+
+        {otherListExtras.length > 0 && (
+          <div className="rounded-xl border border-zinc-200 px-3 py-2 dark:border-zinc-800">
+            <p className="text-xs font-medium uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+              More extras on {listAccount}&apos;s list
+            </p>
+            <div className="mt-2 grid gap-x-4 gap-y-2 sm:grid-cols-2">
+              {otherListExtras.map((extra) =>
+                extra.type === "unit" ? (
+                  <label key={extra.id} className="flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300">
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="1"
+                      value={form.customerExtras[extra.id] ?? ""}
+                      onChange={(e) => setCustomerExtra(extra.id, e.target.value)}
+                      placeholder="0"
+                      aria-label={`${extra.name}, how many`}
+                      className={`${inputClass} w-16`}
+                    />
+                    <span>
+                      {extra.name}{" "}
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">{customerExtraPrice(extra)}</span>
+                    </span>
+                  </label>
+                ) : (
+                  <label key={extra.id} className="flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(num(form.customerExtras[extra.id] ?? ""))}
+                      onChange={(e) => setCustomerExtra(extra.id, e.target.checked ? "1" : "")}
+                      className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
+                    />
+                    <span>
+                      {extra.name}{" "}
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">{customerExtraPrice(extra)}</span>
+                    </span>
+                  </label>
+                ),
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <Labeled label="Wait at pickup (min)" hint={`${freeWait} min free`}>
@@ -1092,7 +1475,14 @@ export function QuoteRequest({
               className={inputClass}
             />
           </Labeled>
-          <Labeled label="Extra delivery attempts" hint="Each one is the base price again">
+          <Labeled
+            label="Extra delivery attempts"
+            hint={
+              listAttempt
+                ? `Each one is ${listAttempt.amount}% of the base (${listAttempt.name})`
+                : "Each one is the base price again"
+            }
+          >
             <input
               type="number"
               inputMode="numeric"
@@ -1104,7 +1494,10 @@ export function QuoteRequest({
               className={inputClass}
             />
           </Labeled>
-          <Labeled label="Airport recovery attempts" hint="$18.00 each">
+          <Labeled
+            label="Airport recovery attempts"
+            hint={listRecovery ? `${customerExtraPrice(listRecovery)} each (${listRecovery.name})` : "$18.00 each"}
+          >
             <input
               type="number"
               inputMode="numeric"
@@ -1118,7 +1511,10 @@ export function QuoteRequest({
           </Labeled>
           {form.helper && (
             <>
-              <Labeled label="Helper hours">
+              <Labeled
+                label="Helper hours"
+                hint={listHelper ? `${listHelper.name}: ${customerExtraPrice(listHelper)} (${listAccount}'s list)` : undefined}
+              >
                 <input
                   type="number"
                   inputMode="decimal"
@@ -1129,17 +1525,19 @@ export function QuoteRequest({
                   className={inputClass}
                 />
               </Labeled>
-              <Labeled label="Helper $ per hour" hint="Priced by quote only on the sheet">
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  step="0.01"
-                  value={form.helperRate}
-                  onChange={(e) => update({ helperRate: e.target.value })}
-                  className={inputClass}
-                />
-              </Labeled>
+              {!listHelper && (
+                <Labeled label="Helper $ per hour" hint="Priced by quote only on the sheet">
+                  <input
+                    type="number"
+                    inputMode="decimal"
+                    min="0"
+                    step="0.01"
+                    value={form.helperRate}
+                    onChange={(e) => update({ helperRate: e.target.value })}
+                    className={inputClass}
+                  />
+                </Labeled>
+              )}
             </>
           )}
         </div>
@@ -1171,8 +1569,12 @@ export function QuoteRequest({
               Submit to Xcelerator
             </button>
           )}
-          {fuel.status === "loading" && calc.status === "idle" ? (
-            <span className="text-xs text-zinc-500 dark:text-zinc-400">Getting the fuel surcharge from Xcelerator…</span>
+          {(fuel.status === "loading" || customer.status === "loading") && calc.status === "idle" ? (
+            <span className="text-xs text-zinc-500 dark:text-zinc-400">
+              {fuel.status === "loading"
+                ? "Getting the fuel surcharge from Xcelerator…"
+                : "Looking up the customer's account and its extras in Xcelerator…"}
+            </span>
           ) : (
             missing.length > 0 && (
               <span className="text-xs text-zinc-500 dark:text-zinc-400">Still needed: {missing.join(", ")}.</span>
@@ -1208,6 +1610,11 @@ export function QuoteRequest({
               </li>
             ))}
           </ul>
+          {calc.quote.priceList && (
+            <p className="mt-2 text-xs text-indigo-700 dark:text-indigo-300">
+              Extras priced from {accountLabel(calc.quote.priceList)}&apos;s own extras list in Xcelerator.
+            </p>
+          )}
           {calc.quote.warnings.map((warning) => (
             <p
               key={warning}
@@ -1224,8 +1631,11 @@ export function QuoteRequest({
             deliveryAddress={calc.deliveryAddress}
             pieces={fields.pieces}
             pallets={fields.pallets}
-            senderEmail={email.from}
             callerName={email.fromName || email.from}
+            account={customerAccount}
+            accountPending={customer.status === "loading" || (customer.status === "ready" && customer.listLoading)}
+            unavailable={customer.status === "unavailable"}
+            onPickAccount={openAccountPicker}
             submitRequest={submitRequest}
           />
 

@@ -24,6 +24,7 @@
 //
 // Server-only: signs in with XCELERATOR_BACKOFFICE_USERNAME / _PASSWORD.
 
+import { toCustomerExtras, type CustomerExtrasList, type XceleratorExtraRow } from "./customer-extras";
 import { geocodePlace } from "./google-maps";
 import { backOfficeRequest, isBackOfficeConfigured } from "./xcelerator-backoffice";
 import {
@@ -108,12 +109,17 @@ export async function suggestXceleratorAccount(
     const name = place?.split(",")[0].trim().split(/\s+/)[0] ?? "";
     if (name.length >= 3 && !/^\d/.test(name)) terms.add(name);
   }
-  const found = await Promise.all([...terms].slice(0, 3).map((t) => getClients(t, "CompanyName").catch(() => [])));
+  const searches = [...terms].slice(0, 3).map((t) => getClients(t, "CompanyName").catch(() => []));
+  // The company-name search is a plain prefix, so "icatl" misses "ICAT Logistics"; account
+  // numbers are usually the name's first letters, so the domain's start is tried there too
+  // (icatlogistics.com > ICATL).
+  if (fromDomain) searches.unshift(getClients(root.slice(0, 5), "AccountNo").catch(() => []));
+  const found = await Promise.all(searches);
   const seen = new Set<number>();
   const candidates = found.flat().filter((a) => !seen.has(a.clientId) && seen.add(a.clientId)).slice(0, 8);
   // The domain names the account when the account's name starts with the whole domain
-  // ("piedmont" > Piedmont Healthcare) or the domain starts with the account's first word
-  // ("questdiagnostics" > Quest Diagnostics).
+  // ("piedmont" > Piedmont Healthcare, "icatlogistics" > ICAT Logistics, Inc.) or the domain
+  // starts with the account's first word ("questdiagnostics" > Quest Diagnostics).
   const byDomain = fromDomain
     ? candidates.filter((a) => {
         const name = squash(a.companyName);
@@ -124,7 +130,8 @@ export async function suggestXceleratorAccount(
   return { account: byDomain.length === 1 ? byDomain[0] : null, candidates };
 }
 
-async function accountByNumber(accountNo: string): Promise<XceleratorAccount> {
+/** The account with exactly this account no; XceleratorQuoteError 404 when there is none. */
+export async function accountByNumber(accountNo: string): Promise<XceleratorAccount> {
   const match = (await getClients(accountNo.trim(), "AccountNo")).find(
     (a) => a.accountNo.toLowerCase() === accountNo.trim().toLowerCase(),
   );
@@ -180,6 +187,8 @@ type SelectData = {
   VehicleTypes?: { Id: number; VehicleName: string }[];
   ServiceTypes?: { Id: number; ServiceName: string; IsDefault?: boolean }[];
   Packages?: { PackageId: number; Package: string }[];
+  /** The account's own extras and their prices. */
+  Extras?: XceleratorExtraRow[];
   Surcharges?: SurchargeRow[];
 };
 
@@ -401,8 +410,10 @@ function fuelFor(
   return basis ? { percent: Math.round(percent * 10000) / 10000, basis, name: names.join(" + ") } : null;
 }
 
+type AccountSelect = { accountNo: string; companyName: string; select: SelectData | null };
+
 /** The account's select data, loaded the way Order Entry does when the account is picked; the reserved number is released. */
-async function readAccountSelectData(accountNo: string): Promise<SelectData | null> {
+async function readAccountSelectData(accountNo: string): Promise<AccountSelect | null> {
   const reserved = await backOfficeRequest<{ OrderTrackingId?: number }>("/api/order/getNewOrderTrackingId");
   const orderTrackingId = reserved?.OrderTrackingId;
   if (!orderTrackingId) return null;
@@ -415,12 +426,71 @@ async function readAccountSelectData(accountNo: string): Promise<SelectData | nu
       `/api/order/getDefaultOrderInfo?_p_ClientId=0&_p_AccountNo=${encodeURIComponent(accountNo)}&_p_OrderTrackingId=${orderTrackingId}&_p_IsMultiMode=false&_p_IsContinuation=false&_p_RouteId=0&_p_LastOrderTrackingId=0`,
     );
     if (!defaults?.ClientId) return null;
-    return await backOfficeRequest<SelectData>(
+    const select = await backOfficeRequest<SelectData>(
       `/api/order/getSelectData?_p_ClientId=${defaults.ClientId}&_p_OrderTrackingId=${orderTrackingId}&_p_AltOrderId=0&_p_TerminalId=${defaults.TerminalId ?? 0}`,
     );
+    return {
+      accountNo: defaults.AccountNo?.trim() || accountNo,
+      companyName: defaults.CompanyName?.trim() ?? "",
+      select,
+    };
   } finally {
     await release(orderTrackingId);
   }
+}
+
+// An account's vehicles, extras and surcharges change rarely, and each read
+// reserves (and releases) an order number, so one read is kept for an hour
+// and shared by the fuel surcharge and the extras list. A failed read is
+// dropped so the next asks again.
+const SELECT_CACHE_MS = 60 * 60 * 1000;
+const selectCache = new Map<string, { at: number; value: Promise<AccountSelect | null> }>();
+
+function accountSelectData(accountNo: string): Promise<AccountSelect | null> {
+  const key = accountNo.trim().toUpperCase();
+  const hit = selectCache.get(key);
+  if (hit && Date.now() - hit.at < SELECT_CACHE_MS) return hit.value;
+  const value = readAccountSelectData(accountNo.trim()).then(
+    (data) => {
+      if (!data) selectCache.delete(key);
+      return data;
+    },
+    (err) => {
+      selectCache.delete(key);
+      throw err;
+    },
+  );
+  selectCache.set(key, { at: Date.now(), value });
+  return value;
+}
+
+/**
+ * The account's own extras list with its prices, as Order Entry loads it for
+ * the account. Null when Xcelerator doesn't load the account; throws when the
+ * back office doesn't answer.
+ */
+export async function customerExtrasFor(accountNo: string): Promise<CustomerExtrasList | null> {
+  if (!isXceleratorQuoteConfigured()) return null;
+  // Order Entry's default-order call answers HTTP 500 (into Xcelerator's error log) for an
+  // account no it doesn't have, so one not read lately is looked up first.
+  const cachedRead = selectCache.get(accountNo.trim().toUpperCase());
+  if (!cachedRead || Date.now() - cachedRead.at >= SELECT_CACHE_MS) {
+    const exists = await accountByNumber(accountNo).then(
+      () => true,
+      (err) => {
+        if (err instanceof XceleratorQuoteError && err.status === 404) return false;
+        throw err;
+      },
+    );
+    if (!exists) return null;
+  }
+  const data = await accountSelectData(accountNo);
+  if (!data) return null;
+  return {
+    accountNo: data.accountNo,
+    companyName: data.companyName,
+    extras: toCustomerExtras(data.select?.Extras ?? []),
+  };
 }
 
 // Fuel surcharges change weekly at most; an account's are kept for an hour so
@@ -430,7 +500,7 @@ const FUEL_CACHE_MS = 60 * 60 * 1000;
 const fuelCache = new Map<string, { at: number; day: string; value: Promise<XceleratorFuelSurcharges | null> }>();
 
 async function fuelSurchargesOf(account: XceleratorAccount, day: string, sendersAccount: boolean) {
-  const select = await readAccountSelectData(account.accountNo);
+  const select = (await accountSelectData(account.accountNo))?.select ?? null;
   const byVehicle: XceleratorFuelSurcharges["byVehicle"] = {};
   for (const vehicleClass of VEHICLE_CLASSES) {
     const fuel = fuelFor(select, vehicleClass, day);
@@ -495,6 +565,14 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
     throw new XceleratorQuoteError(501, "Xcelerator's back office isn't connected (set XCELERATOR_BACKOFFICE_USERNAME and _PASSWORD).");
   }
   const { fields: charges, lines, fuelCents, fuelLabel, totalCents } = chargeFields(req.quote);
+  // Extras priced from one account's list are that account's prices only.
+  const priceList = req.quote.priceList ?? null;
+  if (priceList && priceList.accountNo.toLowerCase() !== req.accountNo.trim().toLowerCase()) {
+    throw new XceleratorQuoteError(
+      409,
+      `The quote's extras are priced from ${priceList.accountNo}'s list but it's being saved under ${req.accountNo}. Recalculate it for ${req.accountNo} first.`,
+    );
+  }
   const [account, pickup, delivery] = await Promise.all([
     accountByNumber(req.accountNo),
     plannedAddress(req.pickupAddress, "pickup"),
@@ -570,8 +648,13 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
     }
     const miscCents = charges.MiscCharge + (fuelInMisc ? fuelCents : 0);
     const chargeCents = totalCents - (fuelAsSurcharge ? fuelCents : 0);
+    if (priceList && charges.MiscCharge > 0) {
+      notes.push(
+        `Extras are priced from ${priceList.accountNo}'s own extras list in Xcelerator and saved together in Misc ("${priceList.accountNo} extras"), not as separate Xcelerator extras.`,
+      );
+    }
     const miscDetail = [
-      charges.MiscCharge > 0 ? "Rate sheet extras" : "",
+      charges.MiscCharge > 0 ? (priceList ? `${priceList.accountNo} extras` : "Rate sheet extras") : "",
       fuelInMisc ? `Fuel surcharge ${req.inputs.fuelPercent}%` : "",
     ]
       .filter(Boolean)

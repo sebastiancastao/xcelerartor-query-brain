@@ -3,7 +3,8 @@ import { draftReplyFromOrder } from "@/lib/agent";
 import { fuelAssignmentFor } from "@/lib/fuel-defaults";
 import { routeMiles } from "@/lib/google-maps";
 import { listOrderDocuments } from "@/lib/order-documents";
-import { calculateQuote, readQuoteInputs } from "@/lib/quote-engine";
+import { readQuoteInputs } from "@/lib/quote-engine";
+import { priceQuote } from "@/lib/quote-pricing";
 import { detectQuoteRequest, draftQuoteReply } from "@/lib/quote-request";
 import { QUOTE_EXTRAS, TRIPS, VEHICLE_CLASSES, type ThreadMessage } from "@/lib/quote-types";
 import { findOrderWithWebAgent, listFieldsFor, WebAgentError } from "@/lib/web-agent";
@@ -19,6 +20,7 @@ import { reviewOrderUrl } from "@/lib/xcelerator-backoffice";
 import type { OrderInquiry } from "@/lib/xcelerator";
 import { xceleratorCallersFromEnv } from "@/lib/xcelerator-portal";
 import {
+  customerExtrasFor,
   isXceleratorQuoteConfigured,
   previewXceleratorQuote,
   saveXceleratorQuote,
@@ -103,13 +105,16 @@ function requireBackOffice(): void {
   }
 }
 
-function quoteForXcelerator(args: Json): QuoteForXcelerator {
-  const inputs = readQuoteInputs(args.inputs);
-  if (!inputs) throw new ToolError("\"inputs\" is missing or incomplete; see the tool's input schema.");
+async function quoteForXcelerator(args: Json): Promise<QuoteForXcelerator> {
+  const read = readQuoteInputs(args.inputs);
+  if (!read) throw new ToolError("\"inputs\" is missing or incomplete; see the tool's input schema.");
+  const accountNo = str(args, "accountNo", 20, true);
+  // The quote is saved under the account, so its own extras list prices the extras unless the inputs name it already.
+  const inputs = read.accountNo ? read : { ...read, accountNo };
   return {
-    accountNo: str(args, "accountNo", 20, true),
+    accountNo,
     inputs,
-    quote: calculateQuote(inputs),
+    quote: await priceQuote(inputs, { strict: true }),
     pickupAddress: str(args, "pickupAddress", 300, true),
     deliveryAddress: str(args, "deliveryAddress", 300, true),
     pieces: count(args.pieces),
@@ -152,7 +157,21 @@ const quoteInputsSchema = {
     additionalDeliveryAttempts: { type: "number" },
     airportRecoveryAttempts: { type: "number" },
     helperHours: { type: "number" },
-    helperHourlyRate: { type: ["number", "null"] },
+    helperHourlyRate: { type: ["number", "null"], description: "Only needed when the account's extras list has no second-person extra." },
+    accountNo: {
+      type: ["string", "null"],
+      description:
+        "The customer's Xcelerator AccountNo (e.g. ICATL). Its own extras list then prices the extras it has instead of the rate sheet; see customer_extras.",
+    },
+    customerExtras: {
+      type: "array",
+      description: "Extras from the account's list that aren't rate-sheet items (customer_extras lists them with their ids), with how many of each (1 for flat or percentage ones).",
+      items: {
+        type: "object",
+        properties: { id: { type: "number" }, count: { type: "number" } },
+        required: ["id", "count"],
+      },
+    },
   },
   required: ["vehicleClass", "miles", "weight", "pickupStart", "deliveryEnd", "fuelPercent", "fuelBasis", "trip"],
 };
@@ -317,7 +336,7 @@ const TOOLS: Tool[] = [
     name: "calculate_quote",
     title: "Calculate quote",
     description:
-      "Prices a shipment on the rate sheet and drafts the reply giving the customer that price. Nothing is saved.",
+      "Prices a shipment on the rate sheet and drafts the reply giving the customer that price. With inputs.accountNo, the extras on that customer's own Xcelerator list are priced from it. Nothing is saved.",
     inputSchema: {
       type: "object",
       properties: {
@@ -332,12 +351,31 @@ const TOOLS: Tool[] = [
     async run(args) {
       const inputs = readQuoteInputs(args.inputs);
       if (!inputs) throw new ToolError("\"inputs\" is missing or incomplete; see the tool's input schema.");
-      const quote = calculateQuote(inputs);
+      const quote = await priceQuote(inputs);
       const reply = await draftQuoteReply(readEmail(args.email), quote, inputs, {
         pickupAddress: str(args, "pickupAddress", 300) || null,
         deliveryAddress: str(args, "deliveryAddress", 300) || null,
       });
       return { quote, reply };
+    },
+  },
+  {
+    name: "customer_extras",
+    title: "Customer extras",
+    description:
+      "A customer's own extras list in Xcelerator with its prices (per unit, flat, or a percentage of transport), and which rate-sheet item each one prices instead. Reading it reserves and releases an order number in Xcelerator, as opening Order Entry does; it is kept for an hour.",
+    inputSchema: {
+      type: "object",
+      properties: { accountNo: { type: "string", description: "Xcelerator AccountNo, e.g. ICATL." } },
+      required: ["accountNo"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    async run(args) {
+      requireBackOffice();
+      const accountNo = str(args, "accountNo", 20, true);
+      const list = await customerExtrasFor(accountNo);
+      if (!list) throw new ToolError(`Xcelerator didn't load account ${accountNo}.`);
+      return list;
     },
   },
   {
@@ -382,7 +420,7 @@ const TOOLS: Tool[] = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     async run(args) {
       requireBackOffice();
-      return { plan: await previewXceleratorQuote(quoteForXcelerator(args)) };
+      return { plan: await previewXceleratorQuote(await quoteForXcelerator(args)) };
     },
   },
   {
@@ -394,7 +432,7 @@ const TOOLS: Tool[] = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     async run(args) {
       requireBackOffice();
-      return { saved: await saveXceleratorQuote(quoteForXcelerator(args)) };
+      return { saved: await saveXceleratorQuote(await quoteForXcelerator(args)) };
     },
   },
   {

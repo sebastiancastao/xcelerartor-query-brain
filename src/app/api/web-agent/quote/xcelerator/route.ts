@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { RouteMilesError } from "@/lib/google-maps";
-import { QuoteEngineError, calculateQuote, readQuoteInputs } from "@/lib/quote-engine";
+import { QuoteEngineError, readQuoteInputs } from "@/lib/quote-engine";
+import { priceQuote } from "@/lib/quote-pricing";
 import { isSameOrigin } from "@/lib/same-origin";
 import {
   XceleratorQuoteError,
@@ -63,7 +64,8 @@ export async function POST(request: NextRequest) {
     const req: QuoteForXcelerator = {
       accountNo,
       inputs,
-      quote: calculateQuote(inputs),
+      // Priced the way the card priced it, with the account's own extras list read again here.
+      quote: await priceQuote(inputs, { strict: true }),
       pickupAddress,
       deliveryAddress,
       pieces: count(body?.pieces),

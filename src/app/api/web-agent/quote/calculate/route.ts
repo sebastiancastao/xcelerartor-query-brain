@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { InquiryEmail } from "@/lib/agent";
-import { QuoteEngineError, calculateQuote, readQuoteInputs } from "@/lib/quote-engine";
+import { QuoteEngineError, readQuoteInputs } from "@/lib/quote-engine";
+import { priceQuote } from "@/lib/quote-pricing";
 import { draftQuoteReply } from "@/lib/quote-request";
 
 function readEmail(value: unknown): InquiryEmail | null {
@@ -20,8 +21,10 @@ function address(value: unknown): string | null {
 }
 
 /**
- * Prices the shipment on Quote Engine's rate sheet (in-process, no API call)
- * and drafts the reply that gives the customer that price. No quote is saved.
+ * Prices the shipment on Quote Engine's rate sheet (in-process, no API call),
+ * with the extras on the customer's own Xcelerator list priced from it when
+ * the inputs name the account, and drafts the reply that gives the customer
+ * that price. No quote is saved.
  */
 export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
@@ -29,7 +32,7 @@ export async function POST(request: Request) {
   if (!inputs) return NextResponse.json({ error: "Fill in the quote details first." }, { status: 400 });
 
   try {
-    const quote = calculateQuote(inputs);
+    const quote = await priceQuote(inputs);
     // A page that doesn't show the reply asks for none, which skips the AI call.
     if (body?.draftReply === false) return NextResponse.json({ quote, reply: "" });
     const reply = await draftQuoteReply(readEmail(body?.email), quote, inputs, {

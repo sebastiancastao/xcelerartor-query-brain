@@ -297,7 +297,17 @@ export type QuoteInputs = {
   helperHours: number;
   /** The agreed hourly rate for a second person in dollars; the sheet prices helpers by quote only. */
   helperHourlyRate: number | null;
+  /**
+   * The Xcelerator account whose own extras list prices the extras (the
+   * server reads the list itself). Null prices every extra on the rate sheet.
+   */
+  accountNo: string | null;
+  /** Extras from that account's list beyond the rate-sheet items, with how many of each. */
+  customerExtras: ChosenCustomerExtra[];
 };
+
+/** An extra from the customer's Xcelerator list: its ExtraId and how many (1 for a flat or percentage one). */
+export type ChosenCustomerExtra = { id: number; count: number };
 
 export type QuoteCharge = { description: string; quantity: number; rateCents: number };
 
@@ -306,6 +316,8 @@ export type QuoteResult = {
   currency: string;
   charges: QuoteCharge[];
   warnings: string[];
+  /** The account whose extras list priced the extras; null or absent when the rate sheet priced them all. */
+  priceList?: { accountNo: string; companyName: string } | null;
 };
 
 export function formatCents(cents: number, currency = "USD"): string {

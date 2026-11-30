@@ -12,7 +12,7 @@ type SaveState =
   | { status: "saved"; saved: SavedXceleratorQuote }
   | { status: "error"; message: string };
 
-function accountLabel(a: XceleratorAccount): string {
+export function accountLabel(a: Pick<XceleratorAccount, "accountNo" | "companyName">): string {
   return `[${a.accountNo}] ${a.companyName}`;
 }
 
@@ -25,11 +25,13 @@ const buttonClass =
 
 /**
  * The quote card's "Submit to Xcelerator" section, shown once a quote is
- * priced. Finds the sender's account (or lets the CSR search for one), shows
- * exactly what Xcelerator would store, and saves it as a quote only when the
- * CSR confirms. The card's own "Submit to Xcelerator" button (beside
- * Recalculate) bumps `submitRequest`, which scrolls here and starts the check. Xcelerator keeps quotes under an account only, so a new
- * customer needs an account picked (for example a prospects account).
+ * priced. Saves under the customer account chosen at the top of the card
+ * (the one whose extras list priced the quote), shows exactly what
+ * Xcelerator would store, and saves it as a quote only when the CSR
+ * confirms. The card's own "Submit to Xcelerator" button (beside
+ * Recalculate) bumps `submitRequest`, which scrolls here and starts the
+ * check. Xcelerator keeps quotes under an account only, so a new customer
+ * needs an account picked (for example a prospects account).
  */
 export function XceleratorQuoteSave({
   inputs,
@@ -37,8 +39,11 @@ export function XceleratorQuoteSave({
   deliveryAddress,
   pieces,
   pallets,
-  senderEmail,
   callerName,
+  account,
+  accountPending,
+  unavailable,
+  onPickAccount,
   submitRequest = 0,
 }: {
   /** The inputs the quote was priced with (the server prices them again). */
@@ -47,107 +52,44 @@ export function XceleratorQuoteSave({
   deliveryAddress: string | null;
   pieces: number | null;
   pallets: number | null;
-  senderEmail: string;
   callerName: string;
+  /** The customer account chosen on the card. */
+  account: XceleratorAccount | null;
+  /** The sender's account (or its extras list) is still being looked up. */
+  accountPending: boolean;
+  /** The back-office login isn't set on this deployment: submitting is switched off without a message. */
+  unavailable: boolean;
+  /** Takes the CSR to the card's account picker. */
+  onPickAccount: () => void;
   /** Bumped by the card's "Submit to Xcelerator" button: scroll here and check the quote. */
   submitRequest?: number;
 }) {
-  const [account, setAccount] = useState<XceleratorAccount | null>(null);
-  const [candidates, setCandidates] = useState<XceleratorAccount[]>([]);
-  const [suggesting, setSuggesting] = useState(true);
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<XceleratorAccount[] | null>(null);
-  const [searchError, setSearchError] = useState("");
   const [save, setSave] = useState<SaveState>({ status: "idle" });
-  // The back-office login isn't set on this deployment (HTTP 501): submitting
-  // is switched off without a message, so the card stays uncluttered.
-  const [unavailable, setUnavailable] = useState(false);
+  // Set when Xcelerator answers 501 although the card thought it was connected.
+  const [refused, setRefused] = useState(false);
+  const off = unavailable || refused;
   const placesSet = Boolean(pickupAddress && deliveryAddress);
   const sectionRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
   // The request already answered: a recalculated quote re-creates this section
   // with the card's current count, which must not start a check by itself.
   const handledRequest = useRef(submitRequest);
   const pendingSubmit = useRef(false);
 
-  // The sender's account, looked up once for this priced quote.
-  const suggestedRef = useRef(false);
-  useEffect(() => {
-    if (suggestedRef.current) return;
-    suggestedRef.current = true;
-    void (async () => {
-      try {
-        const res = await fetch("/api/web-agent/quote/xcelerator", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "suggest", senderEmail, pickupAddress, deliveryAddress }),
-        });
-        const data = (await res.json().catch(() => null)) as
-          | { account?: XceleratorAccount | null; candidates?: XceleratorAccount[]; error?: string }
-          | null;
-        if (res.status === 501) {
-          setUnavailable(true);
-        } else if (!res.ok) {
-          setSave({ status: "error", message: data?.error ?? `Xcelerator error (${res.status})` });
-        } else {
-          setAccount(data?.account ?? null);
-          setCandidates(data?.candidates ?? []);
-        }
-      } catch {
-        // The CSR can still search for the account.
-      } finally {
-        setSuggesting(false);
-      }
-    })();
-    // Runs once per priced quote (the section is re-created when the quote is recalculated).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Account search as the CSR types.
-  useEffect(() => {
-    const q = query.trim();
-    if (q.length < 2) return;
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const res = await fetch(`/api/web-agent/quote/xcelerator/accounts?q=${encodeURIComponent(q)}`);
-        const data = (await res.json().catch(() => null)) as { accounts?: XceleratorAccount[]; error?: string } | null;
-        if (cancelled) return;
-        if (res.status === 501) setUnavailable(true);
-        setResults(res.ok ? (data?.accounts ?? []) : []);
-        setSearchError(res.ok || res.status === 501 ? "" : (data?.error ?? "The account search failed."));
-      } catch {
-        if (!cancelled) setSearchError("The account search failed.");
-      }
-    }, 300);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [query]);
-
-  // The card's "Submit to Xcelerator" button: once the sender's account is
-  // looked up, check the quote with Xcelerator, or ask for the account.
+  // The card's "Submit to Xcelerator" button: once the account is known,
+  // check the quote with Xcelerator, or ask for the account.
   useEffect(() => {
     if (submitRequest !== handledRequest.current) {
       handledRequest.current = submitRequest;
       pendingSubmit.current = true;
       sectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-    if (!pendingSubmit.current || suggesting) return;
+    if (!pendingSubmit.current || accountPending) return;
     pendingSubmit.current = false;
-    if (!account) searchRef.current?.focus();
-    else if (placesSet && !unavailable && (save.status === "idle" || save.status === "error")) void send("preview");
+    if (!account) onPickAccount();
+    else if (placesSet && !off && (save.status === "idle" || save.status === "error")) void send("preview");
     // send and the state it reads are current on the render that runs this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [submitRequest, suggesting]);
-
-  function choose(a: XceleratorAccount) {
-    setAccount(a);
-    setQuery("");
-    setResults(null);
-    setSave({ status: "idle" });
-  }
+  }, [submitRequest, accountPending]);
 
   async function send(action: "preview" | "save") {
     if (!account || !placesSet) return;
@@ -172,7 +114,7 @@ export function XceleratorQuoteSave({
         | { plan?: XceleratorQuotePlan; saved?: SavedXceleratorQuote; error?: string }
         | null;
       if (res.status === 501) {
-        setUnavailable(true);
+        setRefused(true);
         setSave({ status: "idle" });
       } else if (!res.ok) {
         setSave({ status: "error", message: data?.error ?? `Xcelerator error (${res.status})` });
@@ -204,66 +146,32 @@ export function XceleratorQuoteSave({
 
   const plan = save.status === "preview" || save.status === "saving" ? save.plan : null;
   const busy = save.status === "checking" || save.status === "saving";
+  const priceSource = inputs.accountNo ? `rate sheet with ${inputs.accountNo}'s own extras` : "rate sheet";
 
   return (
     <div ref={sectionRef} className="mt-5 border-t border-zinc-100 pt-4 dark:border-zinc-800">
       <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Submit to Xcelerator</h3>
 
-      <div className="mt-2 flex flex-col gap-2 text-sm">
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-zinc-600 dark:text-zinc-400">Account:</span>
         {account ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-zinc-600 dark:text-zinc-400">Account:</span>
-            <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-medium text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
-              {accountLabel(account)}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setAccount(null);
-                setSave({ status: "idle" });
-              }}
-              disabled={busy}
-              className="text-xs font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400"
-            >
-              Change
-            </button>
-          </div>
+          <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-medium text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300">
+            {accountLabel(account)}
+          </span>
         ) : (
-          <>
-            <input
-              ref={searchRef}
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={suggesting ? "Looking up the sender's account…" : "Search an account by name or number"}
-              className="w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-indigo-500 focus:ring-4 focus:ring-indigo-500/15 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            />
-            {searchError && <span className="text-xs text-red-600 dark:text-red-400">{searchError}</span>}
-            {(query.trim().length >= 2 && results ? results : candidates).length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {(query.trim().length >= 2 && results ? results : candidates).map((a) => (
-                  <button
-                    key={a.clientId}
-                    type="button"
-                    onClick={() => choose(a)}
-                    className="rounded-full border border-zinc-300 px-2.5 py-0.5 text-xs text-zinc-700 hover:border-indigo-400 hover:text-indigo-700 dark:border-zinc-700 dark:text-zinc-300 dark:hover:text-indigo-300"
-                  >
-                    {accountLabel(a)}
-                  </button>
-                ))}
-              </div>
-            )}
-            {query.trim().length >= 2 && results?.length === 0 && (
-              <span className="text-xs text-zinc-500 dark:text-zinc-400">No account starts with that.</span>
-            )}
-            {!suggesting && !unavailable && (
-              <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                {candidates.length > 0 ? "Pick the sender's account. " : "No account matched the sender. "}
-                Xcelerator keeps quotes under an account only, so for a new customer pick a prospects account or add the
-                customer under Accounting, Clients first.
-              </span>
-            )}
-          </>
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">
+            {accountPending ? "Looking up the sender's account…" : "None chosen yet."}
+          </span>
+        )}
+        {!off && (
+          <button
+            type="button"
+            onClick={onPickAccount}
+            disabled={busy}
+            className="text-xs font-medium text-indigo-600 hover:underline disabled:opacity-50 dark:text-indigo-400"
+          >
+            {account ? "Change" : "Choose the account"}
+          </button>
         )}
       </div>
 
@@ -281,7 +189,9 @@ export function XceleratorQuoteSave({
             {plan.packages && ` · ${plan.packages}`}
           </dd>
           <dt className="text-zinc-500 dark:text-zinc-400">Price</dt>
-          <dd className="font-medium text-zinc-900 dark:text-zinc-100">{plan.total} (rate sheet, entered as a manual price)</dd>
+          <dd className="font-medium text-zinc-900 dark:text-zinc-100">
+            {plan.total} ({priceSource}, entered as a manual price)
+          </dd>
           {plan.notes.map((note) => (
             <dd key={note} className="col-span-2 text-amber-700 dark:text-amber-400">
               {note}
@@ -319,9 +229,9 @@ export function XceleratorQuoteSave({
           <button
             type="button"
             onClick={() => void send("preview")}
-            disabled={!account || !placesSet || busy || unavailable}
+            disabled={!account || !placesSet || busy || off}
             title={
-              unavailable
+              off
                 ? "Not connected to Xcelerator's back office"
                 : !placesSet
                   ? "Fill in the pickup and delivery places first"
@@ -334,12 +244,12 @@ export function XceleratorQuoteSave({
             {save.status === "checking" ? "Checking with Xcelerator…" : "Submit to Xcelerator"}
           </button>
         )}
-        {!plan && !unavailable && (
+        {!plan && !off && (
           <span className="text-xs text-zinc-500 dark:text-zinc-400">
             {!placesSet
               ? "Fill in the pickup and delivery places and recalculate first."
               : !account
-                ? "Choose the account first."
+                ? "Choose the customer's account at the top of the card. Xcelerator keeps quotes under an account only, so for a new customer pick a prospects account or add the customer under Accounting, Clients first."
                 : "You'll see what Xcelerator will store before anything is saved."}
           </span>
         )}

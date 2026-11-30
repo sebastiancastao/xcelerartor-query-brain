@@ -1,19 +1,53 @@
 // Prices a shipment on Quote Engine's ATL rate sheet, run in-process
 // (src/lib/atl-rates.ts) rather than over the Quote Engine API, so no key or
 // network call is needed. Read-only: nothing is saved and no order is created.
+//
+// When the quote's Xcelerator account is known, its own extras list prices
+// the extras it has (customer-extras.ts): the rate sheet still prices the
+// transport, waiting, weight and calendar charges and any extra the account
+// doesn't list, the customer's prices are added for the rest, and the fuel
+// surcharge is worked out on top the same way the sheet does it. atl-rates.ts
+// itself stays Quote Engine's copy, unedited.
 
-import { RateError, blankAtlPricing, calculateAtlRate } from "./atl-rates";
+import { RateError, blankAtlPricing, calculateAtlRate, type Charge } from "./atl-rates";
+import {
+  customerExtraPrice,
+  listExtraFor,
+  unitExtraCents,
+  type CustomerExtra,
+  type CustomerExtrasList,
+} from "./customer-extras";
 import {
   QUOTE_EXTRAS,
   TRIPS,
   VEHICLE_CLASSES,
   easternWallClockToIso,
+  formatCents,
+  type ChosenCustomerExtra,
   type QuoteInputs,
   type QuoteResult,
 } from "./quote-types";
 
 function finite(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+function readAccountNo(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const accountNo = value.trim();
+  return /^[A-Za-z0-9_.-]{1,20}$/.test(accountNo) ? accountNo : null;
+}
+
+function readChosenExtras(value: unknown): ChosenCustomerExtra[] {
+  if (!Array.isArray(value)) return [];
+  const chosen = new Map<number, number>();
+  for (const item of value.slice(0, 50)) {
+    const r = item as Record<string, unknown> | null;
+    if (!r || !Number.isInteger(r.id) || (r.id as number) <= 0) continue;
+    if (!finite(r.count) || r.count <= 0 || r.count > 1000) continue;
+    chosen.set(r.id as number, Math.round(r.count * 100) / 100);
+  }
+  return [...chosen].map(([id, count]) => ({ id, count }));
 }
 
 /** Quote inputs as a page sent them, or null when malformed. The rate sheet checks ranges; this only checks the shape. */
@@ -25,6 +59,7 @@ export function readQuoteInputs(value: unknown): QuoteInputs | null {
   if (!finite(v.miles) || !finite(v.weight) || !finite(v.fuelPercent)) return null;
   if (v.fuelBasis !== "transport" && v.fuelBasis !== "subtotal") return null;
   if (typeof v.pickupStart !== "string" || typeof v.deliveryEnd !== "string") return null;
+  const accountNo = readAccountNo(v.accountNo);
   return {
     vehicleClass: v.vehicleClass as QuoteInputs["vehicleClass"],
     miles: v.miles,
@@ -43,6 +78,9 @@ export function readQuoteInputs(value: unknown): QuoteInputs | null {
     airportRecoveryAttempts: finite(v.airportRecoveryAttempts) ? v.airportRecoveryAttempts : 0,
     helperHours: finite(v.helperHours) ? v.helperHours : 0,
     helperHourlyRate: finite(v.helperHourlyRate) ? v.helperHourlyRate : null,
+    accountNo,
+    // Extras from a list only count with the account whose list they are on.
+    customerExtras: accountNo ? readChosenExtras(v.customerExtras) : [],
   };
 }
 
@@ -56,13 +94,26 @@ export class QuoteEngineError extends Error {
   }
 }
 
-/** Prices a shipment on the rate sheet. Read-only: no quote is saved and no order is created. */
-export function calculateQuote(inputs: QuoteInputs): QuoteResult {
+/**
+ * Prices a shipment on the rate sheet, with the extras on `list` (the
+ * account's own extras list, read by the server) priced from it. Read-only:
+ * no quote is saved and no order is created.
+ */
+export function calculateQuote(inputs: QuoteInputs, list: CustomerExtrasList | null = null): QuoteResult {
   const start = easternWallClockToIso(inputs.pickupStart);
   const end = easternWallClockToIso(inputs.deliveryEnd);
   if (!start || !end) throw new QuoteEngineError(400, "Set the pickup start and delivery end.");
+  if (list && list.accountNo.toLowerCase() !== (inputs.accountNo ?? "").toLowerCase()) {
+    throw new QuoteEngineError(409, `The extras list read is ${list.accountNo}'s, not ${inputs.accountNo ?? "no account"}'s.`);
+  }
 
-  const extras = Object.fromEntries(QUOTE_EXTRAS.map((extra) => [extra, inputs.extras.includes(extra)]));
+  // Rate-sheet extras the account lists are priced from its list, so the sheet leaves them out.
+  const onList = (item: Parameters<typeof listExtraFor>[1]) => listExtraFor(list, item);
+  const recovery = onList("airportRecovery");
+  const attempt = onList("deliveryAttempt");
+  const helper = onList("helper");
+  const sheetExtras = inputs.extras.filter((extra) => !onList(extra));
+  const extras = Object.fromEntries(QUOTE_EXTRAS.map((extra) => [extra, sheetExtras.includes(extra)]));
   const pricing = {
     ...blankAtlPricing(),
     ...extras,
@@ -78,23 +129,143 @@ export function calculateQuote(inputs: QuoteInputs): QuoteResult {
     dryIcePounds: inputs.dryIcePounds,
     pickupWaitMinutes: inputs.pickupWaitMinutes,
     deliveryWaitMinutes: inputs.deliveryWaitMinutes,
-    additionalDeliveryAttempts: inputs.additionalDeliveryAttempts,
-    airportRecoveryAttempts: inputs.airportRecoveryAttempts,
-    helperHours: inputs.helperHours,
-    helperHourlyRateCents: inputs.helperHourlyRate === null ? null : Math.round(inputs.helperHourlyRate * 100),
+    additionalDeliveryAttempts: attempt ? 0 : inputs.additionalDeliveryAttempts,
+    airportRecoveryAttempts: recovery ? 0 : inputs.airportRecoveryAttempts,
+    helperHours: helper ? 0 : inputs.helperHours,
+    helperHourlyRateCents:
+      helper || inputs.helperHourlyRate === null ? null : Math.round(inputs.helperHourlyRate * 100),
   };
 
   try {
-    const { charges, snapshot } = calculateAtlRate(pricing, { weight: inputs.weight, start, end });
-    return {
-      totalCents: snapshot.totalCents,
-      currency: "USD",
-      charges: charges.map(({ description, quantity, rateCents }) => ({ description, quantity, rateCents })),
-      warnings: snapshot.warnings,
-    };
+    if (!list) {
+      const { charges, snapshot } = calculateAtlRate(pricing, { weight: inputs.weight, start, end });
+      return {
+        totalCents: snapshot.totalCents,
+        currency: "USD",
+        charges: charges.map(({ description, quantity, rateCents }) => ({ description, quantity, rateCents })),
+        warnings: snapshot.warnings,
+        priceList: null,
+      };
+    }
+    return withCustomerExtras(inputs, list, pricing, { weight: inputs.weight, start, end });
   } catch (err) {
     // The rate sheet's own rule messages ("Enter the actual vehicle cargo capacity…") go to the CSR as-is.
     if (err instanceof RateError) throw new QuoteEngineError(400, err.message);
     throw err;
   }
+}
+
+/**
+ * The sheet's charges without fuel, the account's extras added from its list,
+ * and the fuel surcharge on top, worked out as atl-rates.ts does: a percentage
+ * of the transport charges (trip plus extra delivery attempts) or of the
+ * pre-fuel subtotal.
+ */
+function withCustomerExtras(
+  inputs: QuoteInputs,
+  list: CustomerExtrasList,
+  pricing: Record<string, unknown>,
+  shipment: { weight: number; start: string; end: string },
+): QuoteResult {
+  if (inputs.fuelPercent < 0 || inputs.fuelPercent > 1000) {
+    throw new QuoteEngineError(400, "Enter a valid confirmed fuel surcharge percentage (0–1000).");
+  }
+  // Fuel is left to the end, once the customer's extras are in.
+  const { charges: sheetCharges, snapshot } = calculateAtlRate(
+    { ...pricing, fuelPercent: 0, fuelBasis: null },
+    shipment,
+  );
+  const charges: Charge[] = [...sheetCharges];
+  const tag = `${list.accountNo} list`;
+  const usd = (cents: number) => formatCents(cents);
+  let transportCents = snapshot.transportCents;
+  const lines: Charge[] = [];
+  const add = (description: string, rateCents: number, quantity = 1) => {
+    if (rateCents > 0 && quantity > 0) lines.push({ description, quantity, rateCents });
+  };
+
+  /** A per-unit, flat or percentage extra for `count` units (1 for flat and percentage ones). */
+  const addExtra = (extra: CustomerExtra, count: number, what = extra.name) => {
+    if (count <= 0) return;
+    if (extra.type === "flat") return add(`${what} · ${tag}`, Math.round(extra.amount * 100));
+    if (extra.type === "percent") {
+      return add(
+        `${what} · ${extra.amount}% of transport charges (${usd(transportCents)}) · ${tag}`,
+        Math.round((transportCents * Math.round(extra.amount * 100)) / 10000),
+      );
+    }
+    const { cents, limited } = unitExtraCents(extra, count);
+    if (!limited && Number.isInteger(count)) return add(`${what} · ${usd(Math.round(extra.amount * 100))}/u · ${tag}`, Math.round(extra.amount * 100), count);
+    add(
+      `${what} · ${count} × ${usd(Math.round(extra.amount * 100))}${limited ? ` · ${usd(cents)} ${limited === "min" ? "minimum" : "maximum"}` : ""} · ${tag}`,
+      cents,
+    );
+  };
+
+  // Extra delivery attempts are part of the transport charge, as on the sheet (and fuel follows them).
+  const attempt = listExtraFor(list, "deliveryAttempt");
+  if (attempt && inputs.additionalDeliveryAttempts > 0) {
+    const extra = attempt;
+    const each = Math.round((snapshot.oneWayBaseCents * Math.round(extra.amount * 100)) / 10000);
+    if (each > 0) {
+      // Saved as the order charge in Xcelerator: the description starts like the sheet's.
+      charges.splice(1, 0, {
+        description: `Additional full delivery attempt · ${extra.amount}% of one-way base (${extra.name}, ${tag})`,
+        quantity: inputs.additionalDeliveryAttempts,
+        rateCents: each,
+      });
+      transportCents += each * inputs.additionalDeliveryAttempts;
+    }
+  }
+
+  for (const item of inputs.extras) {
+    const extra = listExtraFor(list, item);
+    if (extra) addExtra(extra, 1);
+  }
+  const recovery = listExtraFor(list, "airportRecovery");
+  if (recovery) addExtra(recovery, inputs.airportRecoveryAttempts, `Airport recovery attempt (${recovery.name})`);
+  const helper = listExtraFor(list, "helper");
+  if (helper && inputs.helperHours > 0) {
+    addExtra(helper, inputs.helperHours, `Second person · ${inputs.helperHours} hr (${helper.name})`);
+  }
+  for (const chosen of inputs.customerExtras) {
+    const extra = list.extras.find((e) => e.id === chosen.id);
+    if (!extra) {
+      throw new QuoteEngineError(409, `An extra picked on the card is no longer on ${list.accountNo}'s list in Xcelerator. Untick it and recalculate.`);
+    }
+    // A rate-sheet item on the list is priced through its own field on the card, never twice.
+    if (extra.sheetItem) continue;
+    addExtra(extra, extra.type === "unit" ? chosen.count : 1);
+  }
+  charges.push(...lines);
+
+  const subtotal = charges.reduce((sum, c) => sum + c.quantity * c.rateCents, 0);
+  const fuelBasisCents = inputs.fuelBasis === "subtotal" ? subtotal : transportCents;
+  const fuelCents = Math.round((fuelBasisCents * Math.round(inputs.fuelPercent * 100)) / 10000);
+  if (fuelCents > 0) {
+    charges.push({
+      description: `Fuel surcharge · ${inputs.fuelPercent}% of ${inputs.fuelBasis === "subtotal" ? "pre-fuel subtotal" : "transport charges"} (${usd(fuelBasisCents)})`,
+      quantity: 1,
+      rateCents: fuelCents,
+    });
+  }
+  const totalCents = subtotal + fuelCents;
+  if (!Number.isSafeInteger(totalCents) || totalCents > 100_000_000) {
+    throw new QuoteEngineError(400, "Quote total exceeds $1,000,000. Request a separate quote.");
+  }
+
+  const warnings = [...snapshot.warnings];
+  const ret = listExtraFor(list, "return");
+  if (inputs.trip === "return" && ret && ret.amount !== 50) {
+    warnings.push(
+      `${list.accountNo}'s list prices a return at ${customerExtraPrice(ret)} (${ret.name}); the quote uses the rate sheet's 50%.`,
+    );
+  }
+  return {
+    totalCents,
+    currency: "USD",
+    charges: charges.map(({ description, quantity, rateCents }) => ({ description, quantity, rateCents })),
+    warnings,
+    priceList: { accountNo: list.accountNo, companyName: list.companyName },
+  };
 }
