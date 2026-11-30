@@ -68,12 +68,13 @@ const KNOWN_FORMAT_RULES: PatternRule[] = [
 
 // Stage 2 — a label the CSR's customer wrote next to their own ID, e.g.
 // "Order #: 48213", "Reference number - ABC-991", "Tracking# 12345",
-// "Job# 214210851W". The separator run allows combinations like "#:" or
-// "No.:" that real emails use.
+// "Job# 214210851W", and DHL's dispatch sheets: "Ticket# 9274349" on the old
+// layout, "JOB NUMBER 2000384405" on the new one. The separator run allows
+// combinations like "#:" or "No.:" that real emails use.
 // Broad on purpose (real-world emails are inconsistent), so every candidate
 // pulled this way is validated by looksLikeId() below before being kept.
 const LABELED_ID_PATTERN =
-  /\b(?:order|job|reference|ref|tracking|invoice|shipment|pro|awb|client\s*ref(?:erence)?)\b(?:\s*(?:number|no\.?|id))?[\s:#-]*([A-Za-z0-9][A-Za-z0-9./-]{2,24})/gi;
+  /\b(?:order|job|ticket|reference|ref|tracking|invoice|shipment|pro|awb|client\s*ref(?:erence)?)\b(?:\s*(?:number|no\.?|id))?[\s:#-]*([A-Za-z0-9][A-Za-z0-9./-]{2,24})/gi;
 const LABELED_ID_CONFIDENCE = 0.72;
 const LABELED_ID_REASON = "Follows an order/reference/tracking label";
 

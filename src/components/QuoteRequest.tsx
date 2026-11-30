@@ -137,9 +137,14 @@ type CustomerState =
       message: string | null;
     };
 
-/** Whether the card offers a rate-sheet extra for this vehicle: the sheet has lift gates and pallet jacks on box trucks only, a customer's own list may not. */
-function extraOffered(extra: QuoteExtra, boxTruck: boolean, list: CustomerExtrasList | null): boolean {
-  return boxTruck || !BOX_TRUCK_ONLY_EXTRAS.includes(extra) || listExtraFor(list, extra) !== null;
+/**
+ * Whether the card offers an extra for this vehicle: lift gates and pallet
+ * jacks are box-truck extras, so smaller orders don't show them, even when
+ * the customer's own list prices them (Brett, 2026-11-30: "no box truck
+ * related extras on the smaller orders").
+ */
+function extraOffered(extra: QuoteExtra, boxTruck: boolean): boolean {
+  return boxTruck || !BOX_TRUCK_ONLY_EXTRAS.includes(extra);
 }
 
 /** The fuel surcharge for a vehicle: Xcelerator's current one, else the default. */
@@ -263,7 +268,7 @@ function buildInputs(form: Form, list: CustomerExtrasList | null): { inputs: Quo
       fuelPercent,
       fuelBasis: form.fuelBasis,
       trip: form.trip,
-      extras: form.extras.filter((extra) => extraOffered(extra, boxTruck, list)),
+      extras: form.extras.filter((extra) => extraOffered(extra, boxTruck)),
       dryIcePounds: num(form.dryIcePounds) ?? 0,
       pickupWaitMinutes: num(form.pickupWait) ?? 0,
       deliveryWaitMinutes: num(form.deliveryWait) ?? 0,
@@ -1081,6 +1086,13 @@ export function QuoteRequest({
         }}
         className="mt-4 flex flex-col gap-4"
       >
+        {customer.status === "unavailable" && (
+          // Said once, so a card without the customer's extras isn't mistaken for missing them.
+          <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950 dark:text-amber-300">
+            Customer extras aren&apos;t available here: Xcelerator&apos;s back-office login isn&apos;t set up on this
+            server, so every extra uses the ATL rate sheet.
+          </p>
+        )}
         {customer.status !== "unavailable" && (
           <div
             ref={customerRowRef}
@@ -1359,12 +1371,13 @@ export function QuoteRequest({
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          {QUOTE_EXTRAS.filter((extra) => extraOffered(extra, boxTruck, customerList)).map((extra) => {
+          {QUOTE_EXTRAS.filter((extra) => extraOffered(extra, boxTruck)).map((extra) => {
+            // With the customer's list, the extra goes by its name there ("Dry Ice PU", "2nd Counter").
             const own = listExtraFor(customerList, extra);
             return (
               <label
                 key={extra}
-                title={own ? `"${own.name}" on ${listAccount}'s extras list in Xcelerator` : undefined}
+                title={own ? `${QUOTE_EXTRA_LABELS[extra]} on the rate sheet; "${own.name}" on ${listAccount}'s list in Xcelerator` : undefined}
                 className="inline-flex items-center gap-1.5 text-sm text-zinc-700 dark:text-zinc-300"
               >
                 <input
@@ -1373,7 +1386,7 @@ export function QuoteRequest({
                   onChange={() => toggleExtra(extra)}
                   className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
                 />
-                {QUOTE_EXTRA_LABELS[extra]}
+                {own ? own.name : QUOTE_EXTRA_LABELS[extra]}
                 {own && <span className="text-xs text-indigo-700 dark:text-indigo-300">{customerExtraPrice(own)}</span>}
               </label>
             );
@@ -1397,7 +1410,7 @@ export function QuoteRequest({
               onChange={(e) => toggleHelper(e.target.checked)}
               className="h-4 w-4 rounded border-zinc-300 text-indigo-600 dark:border-zinc-700"
             />
-            Second person (helper)
+            {listHelper ? `Second person (${listHelper.name})` : "Second person (helper)"}
             {listHelper && (
               <span className="text-xs text-indigo-700 dark:text-indigo-300" title={`"${listHelper.name}" on ${listAccount}'s extras list`}>
                 {customerExtraPrice(listHelper)}
