@@ -4,13 +4,9 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import type { OrderInquiry } from "@/lib/xcelerator";
-import type { InquiryEmail } from "@/lib/agent";
-import { buildSuggestedReply } from "@/lib/email";
 import { detectOrderReferences, type DetectedReference } from "@/lib/reference-detection";
 import {
   MissiveEmailSense,
-  insertIntoMissiveReply,
-  isMissiveHost,
   openLinkInNewTab,
   type MissiveSenseStatus,
 } from "@/components/MissiveEmailSense";
@@ -38,19 +34,6 @@ type LookupState =
       /** e.g. "found under the QUKIN account instead of the default one" or "the default Xcelerator login is currently failing" — surfaced so a CSR knows to flag it rather than the app silently papering over it. */
       warning?: string;
     };
-
-type ReplyState =
-  | { status: "idle" }
-  | { status: "loading" }
-  /** `asks`: what the open email asks for, as the AI read it; empty when there was no email. */
-  | { status: "ready"; text: string; asks: string[] };
-
-/** Putting the AI reply into a reply draft in Missive. */
-type ReplyInsertState =
-  | { status: "idle" }
-  | { status: "inserting" }
-  | { status: "inserted" }
-  | { status: "error"; message: string };
 
 function formatMaybeDate(value: string | null): string {
   if (!value) return "TBD";
@@ -94,15 +77,6 @@ function ChevronIcon({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
       <path d="M5.5 7.75L10 12.25l4.5-4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function ReplyIcon({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
-      <path d="M8 5.5L3.75 9.75 8 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M4.25 9.75h6.5a5 5 0 0 1 5 5v.75" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
     </svg>
   );
 }
@@ -225,18 +199,10 @@ export default function WebAgentHome() {
   const card = embedded ? "p-4" : "p-6";
   const [referenceNumber, setReferenceNumber] = useState("");
   const [state, setState] = useState<LookupState>({ status: "idle" });
-  const [copied, setCopied] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
-  // Shipment details start collapsed so the AI reply below is visible
-  // without scrolling; each new lookup collapses them again.
+  // Shipment details start collapsed; each new lookup collapses them again.
   const [showShipmentDetails, setShowShipmentDetails] = useState(false);
   const [live, setLive] = useState<boolean | null>(null);
-  const [aiDrafting, setAiDrafting] = useState(false);
-  const [reply, setReply] = useState<ReplyState>({ status: "idle" });
-  // Whether Missive is hosting this page; only then can the AI reply go
-  // straight into a reply draft there.
-  const [missiveHost, setMissiveHost] = useState(false);
-  const [replyInsert, setReplyInsert] = useState<ReplyInsertState>({ status: "idle" });
 
   // Order/reference detection: MissiveEmailSense below senses whichever
   // email the CSR currently has open in Missive; opening an email with a
@@ -253,10 +219,6 @@ export default function WebAgentHome() {
   // Numbers each lookup. Opening another email starts a new lookup while the
   // previous one may still be running; only the newest one may show its result.
   const lookupSeqRef = useRef(0);
-  // The email open in Missive, so the AI reply answers what it actually
-  // asks. Cleared when no single email is open; outside Missive it stays
-  // null and the reply is the general status update.
-  const openEmailRef = useRef<InquiryEmail | null>(null);
   // The Missive email whose attachments and document links are listed;
   // scanId changes on every scan (Rescan included) so the list reloads.
   const [emailScan, setEmailScan] = useState<{ conversationId: string; scanId: number } | null>(null);
@@ -267,10 +229,7 @@ export default function WebAgentHome() {
   useEffect(() => {
     fetch("/api/config")
       .then((res) => res.json())
-      .then((data) => {
-        setLive(Boolean(data.live));
-        setAiDrafting(Boolean(data.aiDrafting));
-      })
+      .then((data) => setLive(Boolean(data.live)))
       .catch(() => setLive(false));
   }, []);
 
@@ -279,15 +238,9 @@ export default function WebAgentHome() {
     if (!ref) return;
     const seq = ++lookupSeqRef.current;
     const current = () => seq === lookupSeqRef.current;
-    // The email this lookup answers, taken now: opening another email
-    // while the lookup runs must not swap the email under this order.
-    const email = openEmailRef.current;
 
     setReferenceNumber(ref);
     setState({ status: "loading" });
-    setReply({ status: "idle" });
-    setReplyInsert({ status: "idle" });
-    setCopied(false);
     setShowShipmentDetails(false);
 
     try {
@@ -321,48 +274,12 @@ export default function WebAgentHome() {
         reviewOrderUrl: body.reviewOrderUrl ?? null,
         warning: body.warning,
       });
-      loadReplyForOrder(body.order, email, current);
     } catch {
       if (current()) setState({ status: "error", message: "Network error — please try again." });
     }
   }
 
-  /** `current` says whether the lookup this reply belongs to is still the one on screen. */
-  async function loadReplyForOrder(order: OrderInquiry, email: InquiryEmail | null, current: () => boolean) {
-    setReply({ status: "loading" });
-
-    try {
-      const res = await fetch("/api/web-agent/reply", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ order, email }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!current()) return;
-      const asks = Array.isArray(data?.asks) ? data.asks.filter((a: unknown): a is string => typeof a === "string") : [];
-      setReply({ status: "ready", text: data?.reply ?? buildSuggestedReply(order), asks: data?.reply ? asks : [] });
-    } catch {
-      if (current()) setReply({ status: "ready", text: buildSuggestedReply(order), asks: [] });
-    }
-  }
-
-  // Opens a reply to the email open in Missive with the AI text in it. It is
-  // never sent from here: the CSR reviews the draft and sends it in Missive.
-  async function handleInsertIntoReply(text: string) {
-    const seq = lookupSeqRef.current;
-    setReplyInsert({ status: "inserting" });
-    try {
-      await insertIntoMissiveReply(text);
-      if (seq === lookupSeqRef.current) setReplyInsert({ status: "inserted" });
-    } catch (error) {
-      if (seq !== lookupSeqRef.current) return;
-      const message =
-        typeof error === "string" ? error : error instanceof Error ? error.message : "";
-      setReplyInsert({ status: "error", message: (message || "Missive did not open the reply").replace(/\.+$/, "") });
-    }
-  }
-
-  async function handleCopy(text: string, onCopied: (copied: boolean) => void = setCopied) {
+  async function handleCopy(text: string, onCopied: (copied: boolean) => void) {
     // Inside an iframe the Clipboard API is often blocked unless the parent
     // grants allow="clipboard-write", so fall back to the older copy command.
     let ok = false;
@@ -412,8 +329,6 @@ export default function WebAgentHome() {
     text: string,
     meta: { subject: string; from: string; fromName: string; body: string; conversationId: string },
   ) {
-    const email = { subject: meta.subject, from: meta.from, fromName: meta.fromName, body: meta.body };
-    openEmailRef.current = email;
     setEmailScan((prev) => ({ conversationId: meta.conversationId, scanId: (prev?.scanId ?? 0) + 1 }));
     const top = applyDetectedText(text);
     if (top && top !== lastAutoLookedUpRef.current) {
@@ -526,18 +441,10 @@ export default function WebAgentHome() {
             <MissiveEmailSense
               onEmailText={handleMissiveEmailText}
               onStatusChange={(status: MissiveSenseStatus) => {
-                // Missive sets its id on init, before it reports an open email.
-                setMissiveHost(isMissiveHost());
                 // No single email open any more: drop the old email's documents.
                 if (status === "waiting" || status === "empty") {
                   setEmailScan(null);
                   setEmailDocs(null);
-                }
-                // The reply only answers an email that is still open and read.
-                // "scanning" leaves it alone: the new email replaces it as soon
-                // as it arrives, and this notice can land after that.
-                if (status !== "ready" && status !== "scanning") {
-                  openEmailRef.current = null;
                 }
               }}
               pasteFallback={false}
@@ -923,70 +830,6 @@ export default function WebAgentHome() {
                 </div>
               )}
             </section>
-
-            <section className={`rounded-2xl border border-zinc-200/70 bg-white ${card} shadow-sm dark:border-zinc-800/70 dark:bg-zinc-900`}>
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">AI-suggested reply</h2>
-                  <Badge tone={aiDrafting ? "indigo" : "zinc"}>{aiDrafting ? "GPT-drafted" : "Template"}</Badge>
-                </div>
-                <div className="flex items-center gap-2">
-                  {missiveHost && (
-                    <button
-                      type="button"
-                      onClick={() => reply.status === "ready" && void handleInsertIntoReply(reply.text)}
-                      disabled={reply.status !== "ready" || replyInsert.status === "inserting"}
-                      title="Opens a reply to this email in Missive with this text in it. Nothing is sent."
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-indigo-500 dark:hover:bg-indigo-400"
-                    >
-                      <ReplyIcon className="h-3.5 w-3.5" />
-                      {replyInsert.status === "inserting" ? "Inserting…" : "Insert into reply"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(reply.status === "ready" ? reply.text : "")}
-                    disabled={reply.status !== "ready"}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 px-2.5 py-1.5 text-xs font-medium text-zinc-700 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                  >
-                    <CopyIcon className="h-3.5 w-3.5" />
-                    {copied ? "Copied!" : "Copy"}
-                  </button>
-                </div>
-              </div>
-              {reply.status === "ready" && reply.asks.length > 0 && (
-                <div className="mb-3 flex flex-col gap-1.5">
-                  <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">The email asks for</span>
-                  <ul className="flex flex-wrap gap-1.5">
-                    {reply.asks.map((ask, i) => (
-                      <li
-                        key={`${i}-${ask}`}
-                        className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs text-indigo-700 dark:border-indigo-900 dark:bg-indigo-950 dark:text-indigo-300"
-                      >
-                        {ask}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              <textarea
-                readOnly
-                value={reply.status === "ready" ? reply.text : "Drafting reply…"}
-                rows={10}
-                className="w-full resize-none rounded-xl border border-zinc-200 bg-zinc-50 p-3.5 font-mono text-xs leading-relaxed text-zinc-800 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200"
-              />
-              {replyInsert.status === "inserted" && (
-                <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">
-                  Put into a reply in Missive. Nothing was sent: review it there and send it.
-                </p>
-              )}
-              {replyInsert.status === "error" && (
-                <p className="mt-2 text-xs text-red-600 dark:text-red-400">
-                  Couldn&apos;t put the reply into Missive ({replyInsert.message}). Use Copy instead.
-                </p>
-              )}
-            </section>
-
           </div>
         )}
 
