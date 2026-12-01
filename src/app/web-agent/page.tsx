@@ -18,8 +18,6 @@ import { EmailDocuments, type EmailDocumentList } from "@/components/EmailDocume
 import { UploadDocumentsToOrder } from "@/components/UploadDocumentsToOrder";
 import { ChargeBreakdown } from "@/components/ChargeBreakdown";
 import { useOrderAttachments } from "@/components/useOrderAttachments";
-import { QuoteReadingDocuments, QuoteRequest } from "@/components/QuoteRequest";
-import { useQuoteDetection } from "@/components/useQuoteDetection";
 import { useEmbedded } from "@/components/useEmbedded";
 
 type LookupState =
@@ -265,9 +263,6 @@ export default function WebAgentHome() {
   // That email's documents as the documents panel loaded them, for the link
   // under the search box and the order card's "Upload documents" button.
   const [emailDocs, setEmailDocs] = useState<EmailDocumentList | null>(null);
-  // Whether the open email asks for a price quote: the quote card prices it
-  // on the rate sheet. Shared with /quote-agent.
-  const quote = useQuoteDetection();
 
   useEffect(() => {
     fetch("/api/config")
@@ -419,9 +414,6 @@ export default function WebAgentHome() {
   ) {
     const email = { subject: meta.subject, from: meta.from, fromName: meta.fromName, body: meta.body };
     openEmailRef.current = email;
-    // Runs beside the order lookup: a quote request usually has no order
-    // number, and when it has one both show.
-    void quote.check(email, meta.conversationId || null);
     setEmailScan((prev) => ({ conversationId: meta.conversationId, scanId: (prev?.scanId ?? 0) + 1 }));
     const top = applyDetectedText(text);
     if (top && top !== lastAutoLookedUpRef.current) {
@@ -546,7 +538,6 @@ export default function WebAgentHome() {
                 // as it arrives, and this notice can land after that.
                 if (status !== "ready" && status !== "scanning") {
                   openEmailRef.current = null;
-                  quote.clear();
                 }
               }}
               pasteFallback={false}
@@ -596,25 +587,7 @@ export default function WebAgentHome() {
           </p>
         )}
 
-        {quote.state.status === "reading-documents" && (
-          <QuoteReadingDocuments
-            summary={quote.state.detection.summary}
-            documents={quote.state.documents}
-            cardClass={card}
-          />
-        )}
-
-        {quote.state.status === "ready" && (
-          <QuoteRequest
-            key={quote.state.id}
-            detection={quote.state.detection}
-            email={quote.state.email}
-            missiveHost={missiveHost}
-            cardClass={card}
-          />
-        )}
-
-        {state.status === "idle" && quote.state.status !== "ready" && quote.state.status !== "reading-documents" && (
+        {state.status === "idle" && (
           <div className={`flex flex-col items-center gap-3 rounded-2xl border border-dashed border-zinc-300 bg-white/60 px-6 ${embedded ? "py-6" : "py-16"} text-center dark:border-zinc-700 dark:bg-zinc-900/40`}>
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-50 text-indigo-600 dark:bg-indigo-950 dark:text-indigo-400">
               <SearchIcon className="h-5 w-5" />
