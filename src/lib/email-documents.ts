@@ -559,6 +559,13 @@ function imageMime(bytes: Buffer): string {
   return "image/webp";
 }
 
+const IMAGE_MIME_EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
 export type FetchedDocument = {
   name: string;
   kind: "pdf" | "image" | "text" | "other";
@@ -586,7 +593,16 @@ async function fetchSource(
   attachmentUrls?: Map<string, string | null>,
 ): Promise<{ source: DocumentSource; bytes: Buffer; kind: FileKind }> {
   const fetched = await fetchRawSource(conversationId, docId, attachmentUrls);
-  if (!isHeic(fetched.bytes)) return fetched;
+  if (!isHeic(fetched.bytes)) {
+    // Phone carriers' text-to-email gateways send photos already turned into
+    // JPEG but still named "image000000.heic"; Xcelerator goes by the name and
+    // refuses them ("Invalid file-type"), so name them after what they are.
+    if (fetched.kind === "image" && /\.(heic|heif|hif)$/i.test(fetched.source.name)) {
+      const ext = IMAGE_MIME_EXTENSIONS[imageMime(fetched.bytes)] ?? "jpg";
+      return { ...fetched, source: { ...fetched.source, name: fetched.source.name.replace(/\.(heic|heif|hif)$/i, `.${ext}`) } };
+    }
+    return fetched;
+  }
   try {
     const jpeg = await heicToJpeg(fetched.bytes);
     return { source: { ...fetched.source, name: jpegName(fetched.source.name) }, bytes: jpeg, kind: "image" };
