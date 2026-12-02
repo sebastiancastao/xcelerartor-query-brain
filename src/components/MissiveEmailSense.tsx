@@ -6,6 +6,7 @@ import type { MouseEvent } from "react";
 import { extractUuids } from "@/lib/missive-id";
 import { messageBodyText, newestBodyText } from "@/lib/missive-text";
 import type { ThreadMessage } from "@/lib/quote-types";
+import { replyAllFields, type ReplyAllFields } from "@/lib/reply-all";
 
 export type MissiveSenseStatus =
   | "loading-script"
@@ -26,6 +27,9 @@ type MissiveIframeMessage = {
   preview?: string | null;
   body?: string | null;
   from_field?: MissiveIframeAddress | null;
+  to_fields?: MissiveIframeAddress[] | null;
+  cc_fields?: MissiveIframeAddress[] | null;
+  reply_to_fields?: MissiveIframeAddress[] | null;
   /** Unix seconds. */
   delivered_at?: number | null;
 };
@@ -50,8 +54,13 @@ type MissiveIframeApi = {
   fetchMessages?: (ids: string[]) => Promise<MissiveIframeMessage[]>;
   /** Asks Missive to open a link in the user's browser. */
   openURL: (url: string) => void;
-  /** Opens a reply draft to the latest message of the open conversation; sends it only when deliver is true. */
-  reply: (options: { deliver?: boolean }) => Promise<unknown>;
+  /**
+   * Opens a reply draft to the latest message of the open conversation; sends
+   * it only when deliver is true. `mailto` takes the same fields as compose
+   * (Missive doesn't document whether its recipients replace or add to the
+   * reply's own).
+   */
+  reply: (options: { deliver?: boolean; mailto?: ReplyAllFields }) => Promise<unknown>;
   /** Inserts HTML in the currently selected composer. */
   insertHtml: (html: string) => Promise<unknown> | undefined;
   /** Set once Missive has initialized this page; null when it is open outside Missive. */
@@ -129,8 +138,51 @@ export async function insertIntoMissiveReply(text: string): Promise<void> {
   if (!missive || !isMissiveHost()) throw new Error("This page is not open inside Missive.");
 
   await settleWithin(missive.reply({ deliver: false }), 4000);
-  const html = textToEmailHtml(text);
+  await insertHtmlIntoNewReply(missive, textToEmailHtml(text));
+}
 
+/**
+ * Opens a reply to the latest message of the email open in Missive, addressed
+ * to everyone on it (see replyAllFields), and puts `html` in it. Nothing is
+ * sent: the CSR checks the draft and sends it from Missive. Missive's API has
+ * no reply-all, so the recipients go in through reply's mailto;
+ * `recipientsListed` is false when Missive didn't say who was on the email,
+ * and the reply then has only Missive's own recipients.
+ */
+export async function replyAllInMissive(
+  html: string,
+  conversationId: string | null,
+): Promise<{ recipientsListed: boolean }> {
+  const missive = window.Missive;
+  if (!missive || !isMissiveHost()) throw new Error("This page is not open inside Missive.");
+
+  const message = conversationId ? await latestIframeMessage(conversationId) : null;
+  const mailto = message ? replyAllFields(message) : null;
+  await settleWithin(missive.reply(mailto ? { deliver: false, mailto } : { deliver: false }), 4000);
+  await insertHtmlIntoNewReply(missive, html);
+  return { recipientsListed: Boolean(mailto) };
+}
+
+/** The open email's latest message with its recipients, as Missive's in-page API gives it. */
+async function latestIframeMessage(conversationId: string): Promise<MissiveIframeMessage | null> {
+  const message = (await fetchIframeConversation(conversationId))?.latest_message ?? null;
+  if (!message || message.to_fields || !message.id) return message;
+  // The conversation may leave the recipients out; the message itself has them.
+  const missive = window.Missive;
+  if (typeof missive?.fetchMessages !== "function") return message;
+  try {
+    const fetched = await Promise.race([
+      missive.fetchMessages([message.id]),
+      wait(IFRAME_FETCH_TIMEOUT_MS).then(() => null),
+    ]);
+    return fetched?.find((m) => m?.id === message.id) ?? message;
+  } catch {
+    return message;
+  }
+}
+
+/** Puts `html` into the reply Missive was just asked to open. */
+async function insertHtmlIntoNewReply(missive: MissiveIframeApi, html: string): Promise<void> {
   // Give the new reply's composer a moment to become the selected one, and
   // retry if Missive says there is no composer yet.
   let lastError: unknown;

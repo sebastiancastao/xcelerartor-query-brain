@@ -7,9 +7,13 @@ import type { OrderInquiry } from "@/lib/xcelerator";
 import { detectOrderReferences, type DetectedReference } from "@/lib/reference-detection";
 import {
   MissiveEmailSense,
+  isMissiveHost,
   openLinkInNewTab,
+  replyAllInMissive,
   type MissiveSenseStatus,
 } from "@/components/MissiveEmailSense";
+import { buildReplyTemplate, firstNameForGreeting, REPLY_TOPIC_LABEL, type ReplyTemplate, type ReplyTopic } from "@/lib/reply-templates";
+import { isOwnAddress } from "@/lib/reply-all";
 import { EmailDocuments, type EmailDocumentList } from "@/components/EmailDocuments";
 import { UploadDocumentsToOrder } from "@/components/UploadDocumentsToOrder";
 import { ChargeBreakdown } from "@/components/ChargeBreakdown";
@@ -34,6 +38,52 @@ type LookupState =
       /** e.g. "found under the QUKIN account instead of the default one" or "the default Xcelerator login is currently failing" — surfaced so a CSR knows to flag it rather than the app silently papering over it. */
       warning?: string;
     };
+
+/** The last "Reply all" pressed on the order card and how it went. */
+type ReplyAction =
+  | { topic: ReplyTopic; status: "working" }
+  /** `recipientsListed`: false when Missive didn't say who else was on the email. */
+  | { topic: ReplyTopic; status: "opened"; recipientsListed: boolean }
+  | { topic: ReplyTopic; status: "copied" }
+  /** `copied`: whether the reply was copied to the clipboard instead. */
+  | { topic: ReplyTopic; status: "error"; message: string; copied: boolean };
+
+/**
+ * Copies a reply as formatted text (so it pastes into an email with its bold
+ * labels and line breaks), with the plain text alongside for plain editors.
+ */
+async function copyReply(template: ReplyTemplate): Promise<boolean> {
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        "text/html": new Blob([template.html], { type: "text/html" }),
+        "text/plain": new Blob([template.text], { type: "text/plain" }),
+      }),
+    ]);
+    return true;
+  } catch {
+    // Inside an iframe the Clipboard API is often blocked; copy a selection instead.
+  }
+  try {
+    const holder = document.createElement("div");
+    // The template's values are HTML-escaped when it is built.
+    holder.innerHTML = template.html;
+    holder.style.position = "fixed";
+    holder.style.left = "-9999px";
+    document.body.appendChild(holder);
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    const ok = document.execCommand("copy");
+    selection?.removeAllRanges();
+    holder.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 function formatMaybeDate(value: string | null): string {
   if (!value) return "TBD";
@@ -78,6 +128,69 @@ function ChevronIcon({ className }: { className?: string }) {
     <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
       <path d="M5.5 7.75L10 12.25l4.5-4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+function ReplyAllIcon({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path d="M9.5 5.5L5.25 9.75 9.5 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M6 5.5L1.75 9.75 6 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M5.75 9.75h5.5a5 5 0 0 1 5 5v.75" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** The reply arrow under an answer's status icon: a reply-all with that answer filled in. */
+function ReplyAllButton({
+  topic,
+  missiveHost,
+  busy,
+  onClick,
+}: {
+  topic: ReplyTopic;
+  missiveHost: boolean;
+  busy: boolean;
+  onClick: () => void;
+}) {
+  const title = missiveHost
+    ? `Reply all with the ${REPLY_TOPIC_LABEL[topic]} answer. Opens a reply in Missive; nothing is sent.`
+    : `Copy the ${REPLY_TOPIC_LABEL[topic]} answer as a formatted reply. Inside Missive this opens a reply all.`;
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={busy}
+      title={title}
+      aria-label={missiveHost ? `Reply all with the ${REPLY_TOPIC_LABEL[topic]} answer` : `Copy the ${REPLY_TOPIC_LABEL[topic]} reply`}
+      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-200 text-zinc-500 transition-colors hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-600 disabled:cursor-wait disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-indigo-700 dark:hover:bg-indigo-950 dark:hover:text-indigo-300"
+    >
+      <ReplyAllIcon className="h-3.5 w-3.5" />
+    </button>
+  );
+}
+
+/** What happened after "Reply all" was pressed, shown under that answer. */
+function ReplyActionNote({ action }: { action: ReplyAction }) {
+  if (action.status === "working") {
+    return <p className="mt-1.5 text-xs text-zinc-500 dark:text-zinc-400">Opening the reply…</p>;
+  }
+  if (action.status === "error") {
+    return (
+      <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
+        {action.message}
+        {action.copied ? " The reply was copied instead; paste it into a reply all." : ""}
+      </p>
+    );
+  }
+  return (
+    <p className="mt-1.5 text-xs text-emerald-700 dark:text-emerald-400">
+      {action.status === "copied"
+        ? "Copied as a formatted reply. Paste it into your reply all."
+        : action.recipientsListed
+          ? "Reply all opened in Missive with this answer. Nothing was sent."
+          : "Reply opened in Missive with this answer. Nothing was sent. Check the recipients: Missive didn't list who else was on the email."}
+    </p>
   );
 }
 
@@ -158,6 +271,8 @@ function StatusRow({
   answer,
   positive,
   times,
+  action,
+  note,
 }: {
   label: string;
   /** Optional line under the label; left out once the stop is done (the times say it). */
@@ -165,19 +280,26 @@ function StatusRow({
   positive: boolean;
   /** Arrival and departure lines shown under the answer, already formatted. */
   times?: { arrived: string; departed: string };
+  /** Shown under the status icon (the reply-all button). */
+  action?: ReactNode;
+  /** Shown under the answer (what the reply-all button did). */
+  note?: ReactNode;
 }) {
   return (
     <div className="flex items-start gap-3 py-3.5">
-      <span
-        className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${
-          positive
-            ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
-            : "bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300"
-        }`}
-      >
-        {positive ? <CheckIcon className="h-3.5 w-3.5" /> : <ClockIcon className="h-3.5 w-3.5" />}
-      </span>
-      <div>
+      <div className="mt-0.5 flex shrink-0 flex-col items-center gap-2">
+        <span
+          className={`flex h-6 w-6 items-center justify-center rounded-full ${
+            positive
+              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
+              : "bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300"
+          }`}
+        >
+          {positive ? <CheckIcon className="h-3.5 w-3.5" /> : <ClockIcon className="h-3.5 w-3.5" />}
+        </span>
+        {action}
+      </div>
+      <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{label}</p>
         {answer && <p className="mt-0.5 text-sm text-zinc-600 dark:text-zinc-400">{answer}</p>}
         {times && (
@@ -188,6 +310,7 @@ function StatusRow({
             <dd className="text-zinc-800 dark:text-zinc-200">{times.departed}</dd>
           </dl>
         )}
+        {note}
       </div>
     </div>
   );
@@ -203,6 +326,13 @@ export default function WebAgentHome() {
   // Shipment details start collapsed; each new lookup collapses them again.
   const [showShipmentDetails, setShowShipmentDetails] = useState(false);
   const [live, setLive] = useState<boolean | null>(null);
+  // Whether Missive is hosting this page: only then can "Reply all" open a
+  // reply there; otherwise it copies the reply.
+  const [missiveHost, setMissiveHost] = useState(false);
+  const [replyAction, setReplyAction] = useState<ReplyAction | null>(null);
+  // Who sent the email open in Missive, for the reply's greeting. Null when
+  // no single email is open (and always outside Missive).
+  const openEmailRef = useRef<{ from: string; fromName: string; conversationId: string } | null>(null);
 
   // Order/reference detection: MissiveEmailSense below senses whichever
   // email the CSR currently has open in Missive; opening an email with a
@@ -242,6 +372,7 @@ export default function WebAgentHome() {
     setReferenceNumber(ref);
     setState({ status: "loading" });
     setShowShipmentDetails(false);
+    setReplyAction(null);
 
     try {
       const res = await fetch(`/api/web-agent/orders/${encodeURIComponent(ref)}`);
@@ -277,6 +408,47 @@ export default function WebAgentHome() {
     } catch {
       if (current()) setState({ status: "error", message: "Network error — please try again." });
     }
+  }
+
+  // "Reply all" on one answer of the order card: the answer as a templated,
+  // formatted reply. Inside Missive it opens a reply to everyone on the open
+  // email with the reply in it (never sent from here); elsewhere, or when
+  // Missive refuses, the reply is copied to paste into an email.
+  async function handleReplyAll(topic: ReplyTopic, forOrder: OrderInquiry) {
+    const seq = lookupSeqRef.current;
+    const stillShown = () => seq === lookupSeqRef.current;
+    const email = openEmailRef.current;
+    // An email we sent ourselves (the latest in the thread) gets a plain "Hello,".
+    const greetingName = email && !isOwnAddress(email.from) ? firstNameForGreeting(email.fromName) : null;
+    const template = buildReplyTemplate(topic, forOrder, { greetingName });
+    setReplyAction({ topic, status: "working" });
+
+    if (isMissiveHost()) {
+      try {
+        const { recipientsListed } = await replyAllInMissive(template.html, email?.conversationId ?? null);
+        if (stillShown()) setReplyAction({ topic, status: "opened", recipientsListed });
+      } catch (error) {
+        const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+        const copied = await copyReply(template);
+        if (stillShown()) {
+          setReplyAction({
+            topic,
+            status: "error",
+            message: `Missive didn't open the reply (${(message || "no answer from Missive").replace(/\.+$/, "")}).`,
+            copied,
+          });
+        }
+      }
+      return;
+    }
+
+    const copied = await copyReply(template);
+    if (!stillShown()) return;
+    setReplyAction(
+      copied
+        ? { topic, status: "copied" }
+        : { topic, status: "error", message: "The browser blocked copying the reply.", copied: false },
+    );
   }
 
   async function handleCopy(text: string, onCopied: (copied: boolean) => void) {
@@ -329,6 +501,7 @@ export default function WebAgentHome() {
     text: string,
     meta: { subject: string; from: string; fromName: string; body: string; conversationId: string },
   ) {
+    openEmailRef.current = { from: meta.from, fromName: meta.fromName, conversationId: meta.conversationId };
     setEmailScan((prev) => ({ conversationId: meta.conversationId, scanId: (prev?.scanId ?? 0) + 1 }));
     const top = applyDetectedText(text);
     if (top && top !== lastAutoLookedUpRef.current) {
@@ -356,6 +529,18 @@ export default function WebAgentHome() {
   // Attaching the email's documents to that order, shared by the order card's
   // "Upload documents" button and the documents panel's per-file buttons.
   const attachments = useOrderAttachments(emailScan?.conversationId ?? null, emailScan?.scanId ?? 0, attachTarget);
+  // Each answer on the order card has its own "Reply all" (Brett's reply arrows).
+  const replyButton = (topic: ReplyTopic) =>
+    order ? (
+      <ReplyAllButton
+        topic={topic}
+        missiveHost={missiveHost}
+        busy={replyAction?.status === "working"}
+        onClick={() => void handleReplyAll(topic, order)}
+      />
+    ) : null;
+  const replyNote = (topic: ReplyTopic) =>
+    replyAction?.topic === topic ? <ReplyActionNote action={replyAction} /> : null;
 
   return (
     <div className="flex flex-1 flex-col bg-gradient-to-b from-zinc-50 to-white font-sans dark:from-zinc-950 dark:to-zinc-900">
@@ -441,11 +626,16 @@ export default function WebAgentHome() {
             <MissiveEmailSense
               onEmailText={handleMissiveEmailText}
               onStatusChange={(status: MissiveSenseStatus) => {
+                // Missive sets its id on init, before it reports an open email.
+                setMissiveHost(isMissiveHost());
                 // No single email open any more: drop the old email's documents.
                 if (status === "waiting" || status === "empty") {
                   setEmailScan(null);
                   setEmailDocs(null);
                 }
+                // Only an email that was read is greeted by name; "ready" is
+                // reported after the email itself, so it must not clear it.
+                if (status !== "ready") openEmailRef.current = null;
               }}
               pasteFallback={false}
             />
@@ -583,6 +773,8 @@ export default function WebAgentHome() {
                       order.delivery.delivered || order.delivery.deliveredAt ? "Not recorded" : "Not yet",
                     ),
                   }}
+                  action={replyButton("pickup")}
+                  note={replyNote("pickup")}
                 />
                 <StatusRow
                   label="Has this order been delivered?"
@@ -599,21 +791,26 @@ export default function WebAgentHome() {
                     ),
                     departed: formatStopTime(order.delivery.departedAt, "Not yet"),
                   }}
+                  action={replyButton("delivery")}
+                  note={replyNote("delivery")}
                 />
                 <div className="flex items-start gap-3 py-3.5">
-                  <span
-                    className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${
-                      order.pod.available
-                        ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
-                        : "bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300"
-                    }`}
-                  >
-                    {order.pod.available ? (
-                      <CheckIcon className="h-3.5 w-3.5" />
-                    ) : (
-                      <ClockIcon className="h-3.5 w-3.5" />
-                    )}
-                  </span>
+                  <div className="mt-0.5 flex shrink-0 flex-col items-center gap-2">
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full ${
+                        order.pod.available
+                          ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/60 dark:text-emerald-300"
+                          : "bg-amber-100 text-amber-700 dark:bg-amber-900/60 dark:text-amber-300"
+                      }`}
+                    >
+                      {order.pod.available ? (
+                        <CheckIcon className="h-3.5 w-3.5" />
+                      ) : (
+                        <ClockIcon className="h-3.5 w-3.5" />
+                      )}
+                    </span>
+                    {replyButton("pod")}
+                  </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">POD information</p>
                     {order.pod.available ? (
@@ -649,6 +846,7 @@ export default function WebAgentHome() {
                         {order.pod.receivedBy ? ` (POD name entered: ${order.pod.receivedBy})` : ""}
                       </p>
                     )}
+                    {replyNote("pod")}
                   </div>
                 </div>
                 <StatusRow
@@ -662,9 +860,21 @@ export default function WebAgentHome() {
                         }).format(order.charges.total)
                       : "Still being finalized"
                   }
+                  action={replyButton("charges")}
+                  note={replyNote("charges")}
                 />
                 {order.charges.breakdown && (
-                  <ChargeBreakdown breakdown={order.charges.breakdown} currency={order.charges.currency} />
+                  <div className="flex items-start gap-3 pb-3.5">
+                    <div className="flex w-6 shrink-0 justify-center pt-2">{replyButton("breakdown")}</div>
+                    <div className="min-w-0 flex-1">
+                      <ChargeBreakdown
+                        breakdown={order.charges.breakdown}
+                        currency={order.charges.currency}
+                        className=""
+                      />
+                      {replyNote("breakdown")}
+                    </div>
+                  </div>
                 )}
               </div>
             </section>

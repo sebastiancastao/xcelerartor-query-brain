@@ -54,13 +54,22 @@ function Group({
  * surcharge (plus other surcharges, taxes and tolls when there are any),
  * ending with Xcelerator's grand total. Read-only.
  */
-export function ChargeBreakdown({ breakdown, currency }: { breakdown: Breakdown; currency: string }) {
+export function ChargeBreakdown({
+  breakdown,
+  currency,
+  className = "mb-3.5 ml-9",
+}: {
+  breakdown: Breakdown;
+  currency: string;
+  /** Spacing around the box; by default it sits indented under the "Final charges" row. */
+  className?: string;
+}) {
   const fuel = breakdown.surcharges.filter((s) => s.fuel !== false);
   const otherSurcharges = breakdown.surcharges.filter((s) => s.fuel === false);
   const pricingNote = breakdown.pricing ? PRICING_NOTE[breakdown.pricing] : null;
 
   return (
-    <div className="mb-3.5 ml-9 rounded-xl border border-zinc-200/80 bg-zinc-50/60 px-3.5 py-3 dark:border-zinc-800 dark:bg-zinc-950/40">
+    <div className={`${className} rounded-xl border border-zinc-200/80 bg-zinc-50/60 px-3.5 py-3 dark:border-zinc-800 dark:bg-zinc-950/40`}>
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
         <p className="text-xs font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">Charge breakdown</p>
         <p className="text-xs text-zinc-400 dark:text-zinc-500">
