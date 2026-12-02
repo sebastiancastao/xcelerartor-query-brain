@@ -10,21 +10,24 @@
 //  5. POST xApi/orderwebapi/saveNewOrder        the order with AltOrderType "Q"; answers { Error, AltRefId: "Q..." }
 //  (api/order/clearTemps releases a reserved number that is not saved, as the screen does on close.)
 //
-// The price is the rate sheet's, written in as a manual price (OverRide 2,
-// which stops Xcelerator's tariff rules): transport, weight, waiting and
-// after-hours in their own charge fields, extras priced from the customer's
-// own list in Xcelerator's Extras box (as Order Entry sends them:
-// "ExtraChosen_<ExtraId>" with a count, TotalExtras set by hand because
-// Order Entry skips its extras calculation on a manual price), and the rate
-// sheet's other extras in Misc ("Rate sheet extras"). Auto-notifications and
-// auto-dispatch are switched off on the quote, so saving it can never email
-// the customer or send a driver.
+// Only the order's own fields are sent: account, caller, addresses, target
+// times, service, vehicle, weight, packages and round trip. No pricing: the
+// quote keeps the account's own pricing scheme (its default OverRide, the
+// tariff) with no charges, extras or surcharges from the card, so Xcelerator
+// rates it itself. Brett, 2026-12-02: saving the card's price as a manual
+// price (OverRide 2) left a manually overridden pricing scheme on the order
+// and zero miles, and both throw off driver commissions. The miles are the
+// ones Xcelerator works out for the two addresses (Order Entry's rating call,
+// with the mileage not overridden), the way its Mileage box fills when a CSR
+// types the addresses; the card's miles go in by hand only when Xcelerator
+// can't work them out. Auto-notifications and auto-dispatch are switched off
+// on the quote, so saving it can never email the customer or send a driver.
 //
 // Verified 2026-11-18 with test quote Q1 under TEST COMPANY [TESTR]: account,
-// caller, addresses, service, vehicle, weight, mileage, packages and every
-// charge field were stored. Xcelerator does not keep target times or
-// comments on a quote (they are set when it becomes an order), so the
-// itemized lines stay on the card and in the reply.
+// caller, addresses, service, vehicle, weight, mileage and packages were
+// stored. Xcelerator does not keep target times or comments on a quote (they
+// are set when it becomes an order), so the itemized price stays on the card
+// and in the reply.
 //
 // Server-only: signs in with XCELERATOR_BACKOFFICE_USERNAME / _PASSWORD.
 
@@ -34,12 +37,10 @@ import { backOfficeRequest, isBackOfficeConfigured } from "./xcelerator-backoffi
 import {
   VEHICLE_CLASSES,
   VEHICLE_LABELS,
-  formatCents,
   type FuelBasis,
   type FuelSurchargeEntry,
   type FuelSurchargeTable,
   type QuoteInputs,
-  type QuoteResult,
   type VehicleClass,
   type XceleratorBaseRate,
 } from "./quote-types";
@@ -158,8 +159,8 @@ export async function accountByNumber(accountNo: string): Promise<XceleratorAcco
 
 export type QuoteForXcelerator = {
   accountNo: string;
+  /** The card's shipment: vehicle, weight, times, trip, and its miles as a fallback. */
   inputs: QuoteInputs;
-  quote: QuoteResult;
   pickupAddress: string;
   deliveryAddress: string;
   pieces: number | null;
@@ -178,8 +179,11 @@ export type XceleratorQuotePlan = {
   vehicle: string;
   service: string;
   packages: string | null;
-  charges: { label: string; amount: string }[];
-  total: string;
+  miles: number;
+  /** "xcelerator": worked out by Xcelerator for the addresses; "card": the card's miles, entered by hand. */
+  milesFrom: "xcelerator" | "card";
+  /** The account's pricing scheme that will rate the quote in Xcelerator, when it says. */
+  pricingScheme: string | null;
   notes: string[];
 };
 
@@ -236,13 +240,6 @@ function matchVehicle(
   return undefined;
 }
 
-/** Order Entry's maxlength on the Misc detail field. */
-const MISC_DETAIL_MAX = 20;
-
-function cents(n: number): number {
-  return Math.round(n) / 100;
-}
-
 /** Atlanta wall clock "YYYY-MM-DDTHH:mm" as Order Entry's "MM/DD/YYYY HH:mm". */
 function oeTime(wall: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(wall);
@@ -290,54 +287,64 @@ async function plannedAddress(place: string, side: string): Promise<PlannedAddre
   };
 }
 
+type RatedMiles = { miles: number | null; pricingScheme: string | null };
+
 /**
- * The rate sheet's charge lines in Order Entry's charge fields; what has no
- * field of its own goes in Misc. Lines priced from the customer's own extras
- * list go in Xcelerator's Extras box instead (`extras`, with the count Order
- * Entry keeps for each, adding up to TotalExtras). The fuel surcharge line is
- * kept apart (`fuelCents`): it goes in Xcelerator's surcharges when the
- * account has a matching one, else in Misc (see prepare).
+ * The miles Xcelerator works out itself between the two addresses, as Order
+ * Entry fills its Mileage box when a CSR types them: its rating call
+ * (api/orderrating/getBase) with the mileage not overridden answers
+ * MileageTotal (whole miles; 16 for ATL airport to Emory on ICATL and TESTR,
+ * 2026-12-02). Only the miles and the scheme's name are kept from it; its
+ * charges are not put on the quote. Null miles when it gives none.
  */
-function chargeFields(quote: QuoteResult) {
-  const f = { OrderCharge: 0, ClientDiscountAmt: 0, WaitTimeCharge: 0, WeightCharge: 0, AfterHoursCharge: 0, MiscCharge: 0 };
-  const lines: { label: string; amount: string }[] = [];
-  const extras = new Map<number, number>();
-  let extrasCents = 0;
-  let fuelCents = 0;
-  let fuelLabel = "";
-  for (const c of quote.charges) {
-    const amount = c.quantity * c.rateCents;
-    const d = c.description;
-    if (/^Fuel surcharge/.test(d)) {
-      fuelCents += amount;
-      fuelLabel = d;
-      continue;
-    }
-    if (c.listExtra) {
-      extrasCents += amount;
-      extras.set(c.listExtra.id, (extras.get(c.listExtra.id) ?? 0) + c.listExtra.count);
-      lines.push({ label: `${d} → Xcelerator extra`, amount: formatCents(amount, quote.currency) });
-      continue;
-    }
-    const field: keyof typeof f = /^(One-way transport|Roundtrip|Return|Additional full delivery attempt)/.test(d)
-      ? "OrderCharge"
-      : /^Account adjustment/.test(d)
-        ? "ClientDiscountAmt"
-        : /waiting/i.test(d)
-        ? "WaitTimeCharge"
-        : /^Excess weight/.test(d)
-          ? "WeightCharge"
-          : /^After hours/.test(d)
-            ? "AfterHoursCharge"
-            : "MiscCharge";
-    f[field] += amount;
-    lines.push({ label: d, amount: formatCents(amount, quote.currency) });
-  }
-  const total = Object.values(f).reduce((a, b) => a + b, 0) + extrasCents + fuelCents;
-  if (total !== quote.totalCents) {
-    throw new XceleratorQuoteError(500, "The charge lines don't add up to the quoted total, so the quote wasn't saved.");
-  }
-  return { fields: f, lines, extras, extrasCents, fuelCents, fuelLabel, totalCents: total };
+async function xceleratorMiles(r: {
+  defaults: DefaultOrder;
+  serviceId: number;
+  vehicleId: number;
+  orderTrackingId: number;
+  roundTrip: boolean;
+  pickup: PlannedAddress;
+  delivery: PlannedAddress;
+  pickupTime: string;
+}): Promise<RatedMiles> {
+  const rating = await backOfficeRequest<{ MileageTotal?: number | null; PricingSchemeName?: string | null } | null>(
+    "/api/orderrating/getBase",
+    {
+      json: {
+        OnlyCheckServiceAvail: false,
+        PricingSchemeId: r.defaults.PricingSchemeId ?? 0,
+        ClientId: r.defaults.ClientId,
+        ServiceId: r.serviceId,
+        VehicleId: r.vehicleId,
+        TerminalId: r.defaults.TerminalId ?? 0,
+        DCsegment_Override: false,
+        OrderTrackingId: r.orderTrackingId,
+        AltOrderId: 0,
+        OverRide: 0,
+        OverRideMileage: false,
+        RoundTrip: r.roundTrip,
+        OnlineUserId: 0,
+        OrderScreen: "NEW",
+        PStreet: r.pickup.street,
+        PCity: r.pickup.city,
+        PState: r.pickup.state,
+        PZip: r.pickup.zip,
+        DStreet: r.delivery.street,
+        DCity: r.delivery.city,
+        DState: r.delivery.state,
+        DZip: r.delivery.zip,
+        PickupTargetFrom: r.pickupTime,
+        PickupTargetTo: r.pickupTime,
+        MileageTotal: 0,
+        PrimaryDriverId: 0,
+      },
+    },
+  );
+  const miles = Number(rating?.MileageTotal ?? 0);
+  return {
+    miles: Number.isFinite(miles) && miles > 0 ? miles : null,
+    pricingScheme: rating?.PricingSchemeName?.trim() || null,
+  };
 }
 
 // --- Fuel surcharge --------------------------------------------------------------
@@ -714,15 +721,6 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
   if (!isXceleratorQuoteConfigured()) {
     throw new XceleratorQuoteError(501, "Xcelerator's back office isn't connected (set XCELERATOR_BACKOFFICE_USERNAME and _PASSWORD).");
   }
-  const { fields: charges, lines, extras, extrasCents, fuelCents, fuelLabel, totalCents } = chargeFields(req.quote);
-  // Extras priced from one account's list are that account's prices only.
-  const priceList = req.quote.priceList ?? null;
-  if (priceList && priceList.accountNo.toLowerCase() !== req.accountNo.trim().toLowerCase()) {
-    throw new XceleratorQuoteError(
-      409,
-      `The quote's extras are priced from ${priceList.accountNo}'s list but it's being saved under ${req.accountNo}. Recalculate it for ${req.accountNo} first.`,
-    );
-  }
   const [account, pickup, delivery] = await Promise.all([
     accountByNumber(req.accountNo),
     plannedAddress(req.pickupAddress, "pickup"),
@@ -771,67 +769,30 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
       services.find((s) => s.Id === defaults.ServiceId) ?? services.find((s) => s.IsDefault) ?? services[0];
     if (!service) throw new XceleratorQuoteError(422, `Account ${account.accountNo} has no service types in Xcelerator.`);
 
-    // The fuel surcharge goes on the quote as Xcelerator's own surcharge
-    // ("Gas Srch" / "Diesel Src" in the Surcharges box) when the account has
-    // one for this vehicle and service with the same % and basis: Order Entry
-    // then works out the same amount. With a manual price (OverRide 2) Order
-    // Entry skips surcharges unless OverRideException_Sur is on, so it is
-    // switched on. Otherwise the fuel amount goes in Misc, named, so the
-    // quote's total still matches.
-    const fuel = fuelFor(select, req.inputs.vehicleClass, req.inputs.deliveryEnd.slice(0, 10), service.Id);
-    const basisText = (b: FuelBasis) => (b === "transport" ? "transport charges" : "all charges");
-    const fuelMatches =
-      fuel !== null &&
-      Math.abs(fuel.percent - req.inputs.fuelPercent) <= 0.001 &&
-      fuel.basis === req.inputs.fuelBasis;
-    const fuelAsSurcharge = fuelCents > 0 && fuelMatches;
-    const fuelInMisc = fuelCents > 0 && !fuelAsSurcharge;
-    if (fuelAsSurcharge) {
-      lines.push({ label: `${fuelLabel} → Xcelerator surcharge "${fuel!.name}"`, amount: formatCents(fuelCents, req.quote.currency) });
-    } else if (fuelCents > 0) {
-      lines.push({ label: `${fuelLabel} → Misc charge`, amount: formatCents(fuelCents, req.quote.currency) });
+    const roundTrip = req.inputs.trip === "roundtrip";
+    const pickupTime = oeTime(req.inputs.pickupStart);
+    const rated = await xceleratorMiles({
+      defaults,
+      serviceId: service.Id,
+      vehicleId: vehicle.Id,
+      orderTrackingId,
+      roundTrip,
+      pickup,
+      delivery,
+      pickupTime,
+    }).catch((err): RatedMiles => {
+      console.error(`Xcelerator's miles for a ${account.accountNo} quote failed:`, err);
+      return { miles: null, pricingScheme: null };
+    });
+    const milesFrom = rated.miles !== null ? "xcelerator" : "card";
+    const miles = rated.miles ?? req.inputs.miles;
+    if (rated.miles === null) {
       notes.push(
-        fuel
-          ? `This account's fuel surcharge in Xcelerator is ${fuel.percent}% (${fuel.name}) of ${basisText(fuel.basis)}; the quote used ${req.inputs.fuelPercent}% of ${basisText(req.inputs.fuelBasis)}, so the fuel amount is saved in Misc rather than as "${fuel.name}".`
-          : `This account has no fuel surcharge in Xcelerator for a ${vehicle.VehicleName} on ${service.ServiceName}, so the ${req.inputs.fuelPercent}% fuel amount is saved in Misc.`,
+        `Xcelerator didn't work out the miles for these addresses, so the card's ${req.inputs.miles} miles are entered by hand (Mileage override on). Check them in Order Entry.`,
       );
+    } else if (Math.abs(rated.miles - req.inputs.miles) >= 1) {
+      notes.push(`Xcelerator works out ${rated.miles} miles for these addresses; the card priced ${req.inputs.miles}.`);
     }
-    const miscCents = charges.MiscCharge + (fuelInMisc ? fuelCents : 0);
-    const chargeCents = totalCents - (fuelAsSurcharge ? fuelCents : 0);
-    // The customer's extras go in the quote's Extras box the way Order Entry
-    // saves them: every extra on the account's list by its input's id, with
-    // its count (0 when not chosen). With a manual price (OverRide 2) Order
-    // Entry doesn't work extras out itself, so TotalExtras is the quote's.
-    const accountExtras = select?.Extras ?? [];
-    for (const id of extras.keys()) {
-      if (!accountExtras.some((row) => row.ExtraId === id)) {
-        throw new XceleratorQuoteError(
-          409,
-          `An extra on the quote is no longer on ${account.accountNo}'s list in Xcelerator. Recalculate the quote.`,
-        );
-      }
-    }
-    const extrasPayload = extras.size
-      ? accountExtras
-          .filter((row) => typeof row.ExtraId === "number")
-          .map((row) => ({ Extra: `ExtraChosen_${row.ExtraId}`, ExtraCount: (extras.get(row.ExtraId!) ?? 0).toFixed(2) }))
-      : [];
-    if (priceList && charges.OrderCharge > 0 && req.quote.charges.some((c) => /^Additional full delivery attempt/.test(c.description))) {
-      notes.push("Extra delivery attempts stay in the order charge, as the rate sheet counts them as transport (and the fuel surcharge follows them).");
-    }
-    // Order Entry's Misc detail holds 20 characters; a longer one makes the save
-    // fail ("String or binary data would be truncated").
-    const miscDetail = (
-      charges.MiscCharge > 0 && fuelInMisc
-        ? `Extras + fuel ${req.inputs.fuelPercent}%`
-        : charges.MiscCharge > 0
-          ? "Rate sheet extras"
-          : fuelInMisc
-            ? `Fuel surch. ${req.inputs.fuelPercent}%`
-            : ""
-    )
-      .slice(0, MISC_DETAIL_MAX)
-      .trim();
 
     const packageList = select?.Packages ?? [];
     const pkg = req.pallets
@@ -839,7 +800,9 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
       : (packageList.find((p) => /\bbox/i.test(p.Package)) ?? packageList[0]);
     const pkgCount = Math.max(1, Math.round(req.pallets ?? req.pieces ?? 1));
 
-    const total = formatCents(totalCents, req.quote.currency);
+    // Only order fields. Pricing (OverRide, charges, extras, surcharges, totals)
+    // stays as the account's default order has it, so Xcelerator's own pricing
+    // scheme rates the quote.
     const overrides: Record<string, unknown> = {
       OrderTrackingId: orderTrackingId,
       CreationUTC: oeCreation(reserved.CreationUtc ?? new Date().toISOString()),
@@ -862,48 +825,18 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
       DCity: delivery.city,
       DState: delivery.state,
       DZip: delivery.zip,
-      PickupTargetFrom: oeTime(req.inputs.pickupStart),
+      PickupTargetFrom: pickupTime,
       PickupTargetTo: null,
       DeliveryTargetFrom: null,
       DeliveryTargetTo: oeTime(req.inputs.deliveryEnd),
       sWeight: Number(req.inputs.weight.toFixed(2)),
-      RoundTrip: req.inputs.trip === "roundtrip",
-      MileageTotal: req.inputs.miles,
-      OverRideMileage: true,
-      // The rate sheet's price, entered by hand (2 = every charge manual, no tariff rules).
-      OverRide: 2,
-      // Keeps the account's fuel surcharge on despite the manual price.
-      OverRideException_Sur: fuelAsSurcharge,
-      HasRated: true,
-      OrderCharge: cents(charges.OrderCharge),
-      WaitTimeCharge: cents(charges.WaitTimeCharge),
-      WeightCharge: cents(charges.WeightCharge),
-      AfterHoursCharge: cents(charges.AfterHoursCharge),
-      MiscCharge: cents(miscCents),
-      MiscChargeDtl: miscDetail,
-      // The account discount Xcelerator rated with the base, where Order Entry keeps it.
-      ClientDiscountAmt: cents(charges.ClientDiscountAmt),
-      OnlineDiscountAmt: 0,
-      OtherChg1: 0,
-      OtherChg2: 0,
-      HourlyCharge: 0,
-      PackageCharge: 0,
-      InsuranceCharge: 0,
-      CODCharge: 0,
-      WarehousingCharge: 0,
-      StopOffCharge: 0,
-      StopOffExtras: 0,
-      TotalExtras: cents(extrasCents),
-      // Order Entry: Subtotal = TotalCharge + TotalSurcharges.
-      TotalSurcharges: cents(fuelAsSurcharge ? fuelCents : 0),
-      Tax1Amount: 0,
-      Tax2Amount: 0,
-      TollCharge: 0,
-      TotalCharge: cents(chargeCents),
-      Subtotal: cents(totalCents),
-      GrandTotal: cents(totalCents),
+      RoundTrip: roundTrip,
+      // Xcelerator's own miles for the addresses, not overridden, as Order Entry
+      // fills them; the card's only when Xcelerator gave none.
+      MileageTotal: miles,
+      OverRideMileage: milesFrom === "card",
       Packages: pkg ? [{ Package: `PkgNum${pkg.PackageId}`, PackageCount: String(pkgCount) }] : [],
-      Extras: extrasPayload,
+      Extras: [],
       SpecialAttributes: [],
       // A quote must never notify anyone or reach a driver.
       AutoDispatchStatus: false,
@@ -922,8 +855,9 @@ async function prepare(req: QuoteForXcelerator): Promise<Prepared> {
         vehicle: vehicle.VehicleName,
         service: service.ServiceName,
         packages: pkg ? `${pkgCount} × ${pkg.Package}` : null,
-        charges: lines,
-        total,
+        miles,
+        milesFrom,
+        pricingScheme: rated.pricingScheme,
         notes,
       },
     };
@@ -978,18 +912,17 @@ export async function saveXceleratorQuote(req: QuoteForXcelerator): Promise<Save
   return { ...prepared.plan, quoteRef, notes: [...prepared.plan.notes, ...(await checkSaved(prepared, quoteRef))] };
 }
 
-type QuoteTotals = { TotalSurcharges?: number; TotalExtras?: number; GrandTotal?: number };
+type SavedPricing = { OrderType?: string | null; OverRide?: number; MileageTotal?: number; OverRideMileage?: boolean };
 
 /**
  * Reads the saved quote back the way Order Entry's Quick Ref does
- * (getQuickRefData with a freshly reserved order number, then getSelectData
- * with the quote's AltOrderId) and says if Xcelerator kept different extras,
- * surcharges or totals than were sent. Quotes aren't orders, so
- * getReviewOrderData can't read them (it answers HTTP 500 into Xcelerator's
- * error log). Verified 2026-11-30 on test quote Q1747 under TESTR. Never throws.
+ * (getQuickRefData with a freshly reserved order number) and says if
+ * Xcelerator kept a different pricing mode or miles than were sent. Quotes
+ * aren't orders, so getReviewOrderData can't read them (it answers HTTP 500
+ * into Xcelerator's error log). Never throws.
  */
 async function checkSaved(prepared: Prepared, quoteRef: string): Promise<string[]> {
-  const sent = prepared.payload as QuoteTotals & { Extras?: { Extra: string; ExtraCount: string }[] };
+  const sent = prepared.payload as SavedPricing;
   const reserved = await backOfficeRequest<{ OrderTrackingId?: number }>("/api/order/getNewOrderTrackingId").catch(() => null);
   const orderTrackingId = reserved?.OrderTrackingId;
   if (!orderTrackingId) return [];
@@ -998,34 +931,17 @@ async function checkSaved(prepared: Prepared, quoteRef: string): Promise<string[
       form: new URLSearchParams({ _p_OrderTrackingId: String(orderTrackingId) }),
       text: true,
     });
-    const saved = await backOfficeRequest<(QuoteTotals & { AltOrderId?: number; TerminalId?: number }) | null>(
+    const saved = await backOfficeRequest<SavedPricing | null>(
       `/api/order/getQuickRefData?_p_ClientId=${prepared.clientId}&_p_OrderTrackingId=${orderTrackingId}&_p_ClientQuickRefId=${encodeURIComponent(quoteRef)}&_p_AltOrderId=0`,
     );
-    if (!saved || typeof saved.GrandTotal !== "number") return [];
+    // An unknown ref answers an empty order (OrderType null).
+    if (!saved?.OrderType) return [];
     const notes: string[] = [];
-    const off = (a: number | undefined, b: number | undefined) => Math.abs((a ?? 0) - (b ?? 0)) > 0.005;
-    const usd = (n: number | undefined) => `$${(n ?? 0).toFixed(2)}`;
-    if (
-      off(saved.TotalSurcharges, sent.TotalSurcharges) ||
-      off(saved.TotalExtras, sent.TotalExtras) ||
-      off(saved.GrandTotal, sent.GrandTotal)
-    ) {
-      notes.push(
-        `Xcelerator stored extras of ${usd(saved.TotalExtras)}, surcharges of ${usd(saved.TotalSurcharges)} and a total of ${usd(saved.GrandTotal)} (sent ${usd(sent.TotalExtras)}, ${usd(sent.TotalSurcharges)} and ${usd(sent.GrandTotal)}); check the quote in Order Entry.`,
-      );
+    if ((saved.OverRide ?? 0) !== (sent.OverRide ?? 0)) {
+      notes.push(`Xcelerator stored pricing override ${saved.OverRide} on the quote (sent ${sent.OverRide ?? 0}); check its pricing in Order Entry.`);
     }
-    const chosen = (sent.Extras ?? []).filter((e) => Number(e.ExtraCount) > 0);
-    if (chosen.length > 0 && saved.AltOrderId) {
-      const select = await backOfficeRequest<SelectData>(
-        `/api/order/getSelectData?_p_ClientId=${prepared.clientId}&_p_OrderTrackingId=${orderTrackingId}&_p_AltOrderId=${saved.AltOrderId}&_p_TerminalId=${saved.TerminalId ?? 0}`,
-      );
-      const kept = new Map((select?.Extras ?? []).map((row) => [`ExtraChosen_${row.ExtraId}`, row]));
-      const notKept = chosen.filter((e) => Math.abs(Number(kept.get(e.Extra)?.ExtraCount ?? 0) - Number(e.ExtraCount)) > 0.005);
-      if (notKept.length > 0) {
-        notes.push(
-          `Xcelerator didn't keep ${notKept.map((e) => kept.get(e.Extra)?.Extra?.trim() || e.Extra).join(", ")} in the quote's Extras box as sent; check the quote in Order Entry.`,
-        );
-      }
+    if (Math.abs((saved.MileageTotal ?? 0) - (sent.MileageTotal ?? 0)) > 0.005) {
+      notes.push(`Xcelerator stored ${saved.MileageTotal ?? 0} miles on the quote (sent ${sent.MileageTotal ?? 0}); check its mileage in Order Entry.`);
     }
     return notes;
   } catch {

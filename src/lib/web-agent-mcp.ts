@@ -108,13 +108,9 @@ function requireBackOffice(): void {
 async function quoteForXcelerator(args: Json): Promise<QuoteForXcelerator> {
   const read = readQuoteInputs(args.inputs);
   if (!read) throw new ToolError("\"inputs\" is missing or incomplete; see the tool's input schema.");
-  const accountNo = str(args, "accountNo", 20, true);
-  // The quote is saved under the account, so its own extras list prices the extras unless the inputs name it already.
-  const inputs = read.accountNo ? read : { ...read, accountNo };
   return {
-    accountNo,
-    inputs,
-    quote: await priceQuote(inputs, { strict: true }),
+    accountNo: str(args, "accountNo", 20, true),
+    inputs: read,
     pickupAddress: str(args, "pickupAddress", 300, true),
     deliveryAddress: str(args, "deliveryAddress", 300, true),
     pieces: count(args.pieces),
@@ -415,7 +411,7 @@ const TOOLS: Tool[] = [
     name: "preview_xcelerator_quote",
     title: "Preview Xcelerator quote",
     description:
-      "Works out everything a quote would be saved with in Xcelerator (account, addresses, vehicle, charges) without saving it. Reserves an order number in Xcelerator.",
+      "Works out everything a quote would be saved with in Xcelerator (account, addresses, vehicle, Xcelerator's miles) without saving it. No price is sent: the account's own pricing scheme rates the quote in Xcelerator. Reserves an order number in Xcelerator.",
     inputSchema: xceleratorQuoteSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     async run(args) {
@@ -427,7 +423,7 @@ const TOOLS: Tool[] = [
     name: "save_xcelerator_quote",
     title: "Save Xcelerator quote",
     description:
-      "Saves the quote in Xcelerator as a quote (\"Q...\"). This writes to Xcelerator: preview it first and only save when the user confirms.",
+      "Saves the quote in Xcelerator as a quote (\"Q...\") with the order fields only; no price is sent. This writes to Xcelerator: preview it first and only save when the user confirms.",
     inputSchema: xceleratorQuoteSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     async run(args) {

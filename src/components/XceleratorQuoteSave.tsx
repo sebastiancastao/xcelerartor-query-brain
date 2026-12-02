@@ -25,10 +25,10 @@ const buttonClass =
 
 /**
  * The quote card's "Submit to Xcelerator" section, shown once a quote is
- * priced. Saves under the customer account chosen at the top of the card
- * (the one whose extras list priced the quote), shows exactly what
- * Xcelerator would store, and saves it as a quote only when the CSR
- * confirms. The card's own "Submit to Xcelerator" button (beside
+ * priced. Saves under the customer account chosen at the top of the card,
+ * shows exactly what Xcelerator would store, and saves it as a quote only
+ * when the CSR confirms. Only the order fields go to Xcelerator, with its
+ * own miles: no price, so the account's pricing scheme rates it there. The card's own "Submit to Xcelerator" button (beside
  * Recalculate) bumps `submitRequest`, which scrolls here and starts the
  * check. Xcelerator keeps quotes under an account only, so a new customer
  * needs an account picked (for example a prospects account).
@@ -46,7 +46,7 @@ export function XceleratorQuoteSave({
   onPickAccount,
   submitRequest = 0,
 }: {
-  /** The inputs the quote was priced with (the server prices them again). */
+  /** The inputs the quote was priced with: vehicle, weight, times, trip and miles. */
   inputs: QuoteInputs;
   pickupAddress: string | null;
   deliveryAddress: string | null;
@@ -135,18 +135,23 @@ export function XceleratorQuoteSave({
     return (
       <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-sm text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950 dark:text-emerald-300">
         <p className="font-medium">
-          Submitted to Xcelerator as quote {s.quoteRef} under {accountLabel(s.account)}, {s.total}.
+          Submitted to Xcelerator as quote {s.quoteRef} under {accountLabel(s.account)}, {s.miles} miles.
         </p>
         <p className="mt-1 text-xs">
-          To book it, open Order Entry, load account {s.account.accountNo} and enter {s.quoteRef} in Quick Ref.
+          No price was sent: Xcelerator rates it from the account&apos;s pricing scheme. To book it, open Order Entry, load
+          account {s.account.accountNo} and enter {s.quoteRef} in Quick Ref.
         </p>
+        {s.notes.map((note) => (
+          <p key={note} className="mt-1 text-xs text-amber-700 dark:text-amber-400">
+            {note}
+          </p>
+        ))}
       </div>
     );
   }
 
   const plan = save.status === "preview" || save.status === "saving" ? save.plan : null;
   const busy = save.status === "checking" || save.status === "saving";
-  const priceSource = inputs.accountNo ? `${inputs.accountNo}'s rates from Xcelerator, rate sheet for the rest` : "rate sheet";
 
   return (
     <div ref={sectionRef} className="mt-5 border-t border-zinc-100 pt-4 dark:border-zinc-800">
@@ -188,9 +193,14 @@ export function XceleratorQuoteSave({
             {plan.vehicle} · {plan.service}
             {plan.packages && ` · ${plan.packages}`}
           </dd>
+          <dt className="text-zinc-500 dark:text-zinc-400">Miles</dt>
+          <dd className="text-zinc-800 dark:text-zinc-200">
+            {plan.miles} ({plan.milesFrom === "xcelerator" ? "worked out by Xcelerator" : "from the card, entered by hand"})
+          </dd>
           <dt className="text-zinc-500 dark:text-zinc-400">Price</dt>
-          <dd className="font-medium text-zinc-900 dark:text-zinc-100">
-            {plan.total} ({priceSource}, entered as a manual price)
+          <dd className="text-zinc-800 dark:text-zinc-200">
+            Not sent. Xcelerator rates the quote from the account&apos;s pricing scheme
+            {plan.pricingScheme ? ` ("${plan.pricingScheme}")` : ""}.
           </dd>
           {plan.notes.map((note) => (
             <dd key={note} className="col-span-2 text-amber-700 dark:text-amber-400">

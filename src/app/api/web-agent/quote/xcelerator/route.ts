@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { RouteMilesError } from "@/lib/google-maps";
 import { QuoteEngineError, readQuoteInputs } from "@/lib/quote-engine";
-import { priceQuote } from "@/lib/quote-pricing";
 import { isSameOrigin } from "@/lib/same-origin";
 import {
   XceleratorQuoteError,
@@ -24,10 +23,11 @@ function count(value: unknown): number | null {
 
 // The quote card's link to Xcelerator:
 //  - "suggest": the sender's account, when the email domain points at one, and other likely accounts.
-//  - "preview": everything the quote would be saved with (account, addresses, vehicle, charges), worked
+//  - "preview": everything the quote would be saved with (account, addresses, vehicle, miles), worked
 //    out in Xcelerator without saving it.
 //  - "save": saves it in Xcelerator as a quote ("Q..."). Only on a CSR's click, from this app's page.
-// The price is always calculated here from the inputs, never taken from the page.
+// No price is sent to Xcelerator: the quote carries the order fields only, and the account's own
+// pricing scheme rates it there.
 export async function POST(request: NextRequest) {
   if (!isXceleratorQuoteConfigured()) {
     return NextResponse.json(
@@ -64,8 +64,6 @@ export async function POST(request: NextRequest) {
     const req: QuoteForXcelerator = {
       accountNo,
       inputs,
-      // Priced the way the card priced it, with the account's own extras list read again here.
-      quote: await priceQuote(inputs, { strict: true }),
       pickupAddress,
       deliveryAddress,
       pieces: count(body?.pieces),
