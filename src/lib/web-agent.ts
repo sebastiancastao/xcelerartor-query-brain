@@ -1148,17 +1148,26 @@ async function portalGet<T>(page: Page, url: string, what: string): Promise<T> {
   );
   // With the session gone the portal answers its API with 401 (seen when the
   // cookies were cleared), or with a redirect to its login page, which
-  // comes back as HTML.
+  // comes back as HTML. When only its server-side session (ASP.NET_SessionId)
+  // has expired and the sign-in cookie is still good, it answers HTTP 200 with
+  // the JSON string "Session Expired" (2026-12-03: that read as an empty order
+  // list, so every production lookup said "Order not found").
   if (res.status === 401) throw new SessionEndedError();
   if (res.status !== 200) {
     throw new Error(`the ${what} failed (${res.status ? `HTTP ${res.status}` : res.text.slice(0, 120)})`);
   }
+  let body: unknown;
   try {
-    return JSON.parse(res.text) as T;
+    body = JSON.parse(res.text);
   } catch {
     if (/loginForm/i.test(res.text)) throw new SessionEndedError();
     throw new Error(`the ${what} did not return data`);
   }
+  if (body === null || typeof body !== "object") {
+    if (typeof body === "string" && /session\s*expired/i.test(body)) throw new SessionEndedError();
+    throw new Error(`the ${what} did not return data (${String(body).slice(0, 120)})`);
+  }
+  return body as T;
 }
 
 /**
